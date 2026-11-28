@@ -2111,9 +2111,9 @@ def _geco_predictor_from_export(frozen: Any) -> GeCoPredictor:
 
     stacker = _export_value(frozen, "stacker", None)
     # The current contract exposes one positive_class for the frozen predictor/stacker.
-    stacker_positive_class = _export_value(
-        frozen, "stacker_positive_class", _export_value(frozen, "positive_class", 1)
-    )
+    stacker_positive_class = _export_value(frozen, "stacker_positive_class", None)
+    if stacker_positive_class is None:
+        stacker_positive_class = _export_value(frozen, "positive_class", 1)
     threshold = float(_export_value(frozen, "threshold", 0.5))
     output_fields = _export_value(
         frozen, "output_fields", ("prediction", "probability")

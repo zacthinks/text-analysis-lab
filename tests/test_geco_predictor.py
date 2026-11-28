@@ -551,3 +551,24 @@ def test_random_forest_individual_frozen_probability():
         GeCoPredictor.single_classifier(forest, n_features=1)
     with pytest.raises(OperatorError, match="requires 2 features"):
         GeCoPredictor.single_classifier(forest).translate(X[:, :1])
+
+
+@pytest.mark.parametrize("as_object", [False, True])
+@pytest.mark.parametrize("stacker_class", ["absent", None, 0])
+def test_bridge_stacker_positive_class_fallback(as_object, stacker_class):
+    # The optional field defaults to None on newer neutral dataclasses.
+    # Explicit class 0 must override the final positive class, not be treated as false.
+    raw = _neutral_committee(positive_class=1)
+    if stacker_class != "absent":
+        raw["stacker_positive_class"] = stacker_class
+    predictor = _bridge(SimpleNamespace(**raw) if as_object else raw)
+    expected_class = 0 if stacker_class == 0 else 1
+    assert predictor.stacker_positive_class == expected_class
+    first = np.array([[0.1], [0.9]])
+    second = np.array([[0.8], [0.2]])
+    expected = 0.8 * second[:, 0] + 0.2 * first[:, 0]
+    if expected_class == 0:
+        expected = 1 - expected
+    np.testing.assert_allclose(
+        predictor.translate(first, second)["probability"], expected
+    )
