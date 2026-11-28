@@ -1,0 +1,68 @@
+name: Pinned GeCo frozen predictor acceptance
+
+on:
+  push:
+    branches: [test/geco-frozen-export-acceptance]
+  workflow_dispatch:
+    inputs:
+      geco_revision:
+        description: Exact GeCo candidate SHA
+        required: true
+        default: bc888e50dac9e97edda1cc07dbeae1230ef71c1a
+      phase:
+        description: Acceptance phase
+        type: choice
+        options: [c4a, c4b]
+        default: c4a
+      tree_forest_member:
+        description: Candidate includes random forest support
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  pinned-real-export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TEAL_REVISION: 9391fb8c4761bd82da5159896f3750f5a8e90739
+      GECO_REVISION: ${{ inputs.geco_revision || 'bc888e50dac9e97edda1cc07dbeae1230ef71c1a' }}
+      TEAL_REAL_PREDICTOR_PHASE: ${{ inputs.phase || 'c4a' }}
+      TEAL_TREE_FOREST_MEMBER: ${{ inputs.tree_forest_member && '1' || '0' }}
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TEAL_REVISION }}
+          path: pinned-teal
+      - uses: actions/checkout@v7
+        with:
+          repository: zacthinks/GeCo
+          ref: ${{ env.GECO_REVISION }}
+          path: pinned-geco
+      - uses: astral-sh/setup-uv@v10.2.0
+      - name: Install exactly the candidate source trees
+        run: |
+          test "$(git -C pinned-teal rev-parse HEAD)" = "$TEAL_REVISION"
+          test "$(git -C pinned-geco rev-parse HEAD)" = "$GECO_REVISION"
+          printf 'TeAL %s\nGeCo %s\nPhase %s\n' "$TEAL_REVISION" "$GECO_REVISION" "$TEAL_REAL_PREDICTOR_PHASE"
+          uv python install 3.11
+          uv venv --python 3.11
+          uv pip install ./pinned-teal ./pinned-geco pytest==8.4.2
+          .venv/bin/python --version
+          uv pip freeze | tee resolved-dependencies.txt
+          .venv/bin/python -c "import sklearn, geometric_coder, text_analysis_lab; print(sklearn.__version__, geometric_coder.__file__, text_analysis_lab.__file__)"
+      - name: Execute actual exports
+        run: .venv/bin/python -m pytest acceptance/geco_frozen_export.py -v -rs -s --junitxml=geco-acceptance.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pinned-geco-acceptance
+          path: |
+            resolved-dependencies.txt
+            geco-acceptance.xml
