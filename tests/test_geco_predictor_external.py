@@ -7,6 +7,8 @@ import pandas as pd
 import pytest
 from scipy import sparse
 from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.tree import DecisionTreeClassifier
 
 pytest.importorskip("pyarrow")
 pytest.importorskip("duckdb")
@@ -324,3 +326,62 @@ def test_batch_size_equivalence(tmp_path: Path) -> None:
         )
     finally:
         project.close()
+
+
+@pytest.mark.parametrize("algorithm,kind", [
+    ("decision_tree_stack", "estimator"),
+    ("future_forest_stack", "estimator"),
+    ("logistic_stack", None),
+])
+def test_learned_committee_project_reopen_and_batches(tmp_path, algorithm, kind):
+    X = np.array([[0.1, 0.7], [0.8, 0.2], [0.3, 0.4], [0.9, 0.9], [0.6, 0.1]])
+    y = np.array([0, 1, 0, 1, 1])
+    forest = RandomForestClassifier(n_estimators=7, random_state=0).fit(X[:, :1], y)
+    member_matrix = np.column_stack([X[:, 1], forest.predict_proba(X[:, :1])[:, 1]])
+    if algorithm == "decision_tree_stack":
+        stacker = DecisionTreeClassifier(max_depth=2, random_state=0)
+    elif algorithm == "future_forest_stack":
+        stacker = RandomForestClassifier(n_estimators=7, random_state=0)
+    else:
+        stacker = LogisticRegression(random_state=0)
+    stacker.fit(member_matrix, y)
+    expected = stacker.predict_proba(member_matrix)[:, 0]
+    keys = [19, 3, 71, 8, 11]
+    path = tmp_path / "project"
+    project = teal.Project.create(path, name="generic_aggregation")
+    try:
+        source0 = _seed_matrix(project, "g0", sparse.csr_matrix(X[:, :1]), keys=keys)
+        source1 = _seed_matrix(project, "g1", X[:, 1:], keys=keys)
+        predictor = GeCoPredictor(
+            [_ColumnProbability(0), forest],
+            source_specs=[{"source_index": 0, "n_features": 1},
+                          {"source_index": 1, "n_features": 1}],
+            member_specs=[{"source_index": 1, "positive_class": 1},
+                          {"source_index": 0, "positive_class": 1}],
+            aggregation=algorithm, aggregation_kind=kind, stacker=stacker,
+            stacker_positive_class=0, threshold=0.7,
+            provenance={"fit_id": 42},
+        )
+        result = project.translate(predictor, [source0, source1], batch_size=2)["output"]
+        frame = _frame(result)
+        assert frame["row_id"].tolist() == keys
+        np.testing.assert_allclose(frame["probability"], expected)
+        np.testing.assert_array_equal(frame["prediction"], expected >= 0.7)
+        operator_id = predictor.operator_id
+    finally:
+        project.close()
+    reopened = teal.Project.open(path)
+    try:
+        frozen = reopened.get_operator(operator_id)
+        assert frozen.aggregation_kind == "estimator"
+        assert frozen.aggregation == algorithm
+        assert frozen.provenance == {"fit_id": 42}
+        result = reopened.translate(
+            frozen, [reopened.get_artifact("g0"), reopened.get_artifact("g1")], batch_size=3
+        )["output"]
+        frame = _frame(result)
+        assert frame["row_id"].tolist() == keys
+        np.testing.assert_allclose(frame["probability"], expected)
+        np.testing.assert_array_equal(frame["prediction"], expected >= 0.7)
+    finally:
+        reopened.close()

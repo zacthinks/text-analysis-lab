@@ -56,6 +56,8 @@ _FIXED_AGGREGATIONS = {
     "harmonic_mean",
     "geometric_mean",
 }
+
+
 def _normalize_aggregation(
     aggregation: str | None, aggregation_kind: str | None
 ) -> tuple[str, str]:
