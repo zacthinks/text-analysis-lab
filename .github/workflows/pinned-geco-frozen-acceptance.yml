@@ -8,7 +8,7 @@ on:
       geco_revision:
         description: Exact GeCo candidate SHA
         required: true
-        default: bc888e50dac9e97edda1cc07dbeae1230ef71c1a
+        default: 8590eb2286d65ef9ee44b46ab729f17b9712ddd7
       phase:
         description: Acceptance phase
         type: choice
@@ -28,8 +28,8 @@ jobs:
     timeout-minutes: 30
     env:
       TEAL_REVISION: 9391fb8c4761bd82da5159896f3750f5a8e90739
-      GECO_REVISION: ${{ inputs.geco_revision || 'bc888e50dac9e97edda1cc07dbeae1230ef71c1a' }}
-      TEAL_REAL_PREDICTOR_PHASE: ${{ inputs.phase || 'c4a' }}
+      GECO_REVISION: ${{ inputs.geco_revision || '8590eb2286d65ef9ee44b46ab729f17b9712ddd7' }}
+      TEAL_REAL_PREDICTOR_PHASE: ${{ inputs.phase || 'c4b' }}
       TEAL_TREE_FOREST_MEMBER: ${{ inputs.tree_forest_member && '1' || '0' }}
       OPENBLAS_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
@@ -57,6 +57,9 @@ jobs:
           .venv/bin/python --version
           uv pip freeze | tee resolved-dependencies.txt
           .venv/bin/python -c "import sklearn, geometric_coder, text_analysis_lab; print(sklearn.__version__, geometric_coder.__file__, text_analysis_lab.__file__)"
+      - name: Run GeCo predictor regression modules
+        working-directory: pinned-geco
+        run: ../.venv/bin/python -m pytest tests/test_generic_frozen_predictor.py tests/test_predictor_export.py -q -rs
       - name: Execute actual exports
         run: .venv/bin/python -m pytest acceptance/geco_frozen_export.py -v -rs -s --junitxml=geco-acceptance.xml
       - uses: actions/upload-artifact@v7
