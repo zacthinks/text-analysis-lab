@@ -65,7 +65,10 @@ def _assert_output(artifact, expected, threshold):
 
 @pytest.mark.parametrize("mode", ["forest_sparse", "forest_dense", "mean", "logistic_stack", "decision_tree_stack"])
 def test_real_frozen_predictor(tmp_path, monkeypatch, mode):
-    if (mode == "decision_tree_stack") != (PHASE == "c4b"):
+    if (PHASE == "c4a" and mode == "decision_tree_stack") or (
+        PHASE == "c4b" and os.environ.get("TEAL_TREE_FOREST_MEMBER") != "1"
+        and mode != "decision_tree_stack"
+    ):
         pytest.skip("Not the selected candidate acceptance phase")
 
     import text_analysis_lab as teal
@@ -148,9 +151,10 @@ def test_real_frozen_predictor(tmp_path, monkeypatch, mode):
         ]
         if expected_kind == "estimator":
             assert exported.stacker_fit_id == int(stack_fit["committee_fit_id"])
+            assert list(stack_fit["member_fit_ids"]) == [m.classifier_fit_id for m in exported.members]
         if PHASE == "c4b":
-            assert exported.aggregation_kind == "estimator"
-            assert exported.manifest()["aggregation_kind"] == "estimator"
+            assert exported.aggregation_kind == expected_kind
+            assert exported.manifest()["aggregation_kind"] == expected_kind
         assert predictor.provenance == dict(exported.provenance)
         assert predictor.threshold == exported.threshold
         assert [m["classifier_fit_id"] for m in predictor.member_specs] == [
