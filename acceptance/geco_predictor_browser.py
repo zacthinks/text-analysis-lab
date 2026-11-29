@@ -79,7 +79,8 @@ def test_predictor_browser(tmp_path):
                 committee = next(r for r in project.classifier_committees(code) if r["name"] == "Browser tree")
                 cid = int(committee["committee_id"])
                 assert committee["aggregation"] == "decision_tree_stack"
-                select("#focus-committee-dropdown", "Browser tree")
+                page.wait_for_function("() => document.querySelector('#focus-committee-dropdown')?.innerText.includes('Browser tree')")
+                assert page.locator("#focus-committee-dropdown").inner_text().find("Browser tree") >= 0
                 tune = page.locator("#focus-tune-hyperparameters input")
                 tune.uncheck()
                 page.locator("#focus-train-committee").click()
@@ -94,6 +95,8 @@ def test_predictor_browser(tmp_path):
                 assert second["training_snapshot"]["aggregation_fit"]["selection"]["method"] == "oof_matrix_cv"
                 select("#focus-recommendation-source", "Selected committee")
                 page.locator("#focus-most-likely").click()
+                page.wait_for_function("() => document.querySelector('#focus-recommendation-status')?.innerText.trim().length > 0")
+                assert project.database.latest_classifier_committee_fit(committee_id=cid, code_id=code)["committee_fit_id"] == second["committee_fit_id"]
                 page.screenshot(path="predictor-browser-success.png", full_page=True)
                 assert not errors, errors
             except Exception:
