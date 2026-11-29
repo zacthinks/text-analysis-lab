@@ -8,7 +8,7 @@ on:
       geco_revision:
         description: Exact GeCo candidate SHA
         required: true
-        default: 848795f70a6f00636f329aa8568f763d2be40877
+        default: b3ac03c899ff2e16b9a8ae88557b8c99a13aa7e4
       phase:
         description: Acceptance phase
         type: choice
@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 30
     env:
       TEAL_REVISION: 9391fb8c4761bd82da5159896f3750f5a8e90739
-      GECO_REVISION: ${{ inputs.geco_revision || '848795f70a6f00636f329aa8568f763d2be40877' }}
+      GECO_REVISION: ${{ inputs.geco_revision || 'b3ac03c899ff2e16b9a8ae88557b8c99a13aa7e4' }}
       TEAL_REAL_PREDICTOR_PHASE: ${{ inputs.phase || 'c4b' }}
       TEAL_TREE_FOREST_MEMBER: ${{ github.event_name == 'push' && '1' || (inputs.tree_forest_member && '1' || '0') }}
       OPENBLAS_NUM_THREADS: "1"
