@@ -62,6 +62,11 @@ jobs:
         run: ../.venv/bin/python -m pytest tests/test_generic_frozen_predictor.py tests/test_predictor_export.py tests/test_decision_tree_stacking.py tests/test_combined_predictor_configuration.py tests/test_configuration_identity.py tests/test_classifiers.py tests/test_aggregation_schema_migration.py tests/test_ui_settings_and_explicit_classifiers.py -q -rs
       - name: Execute actual exports
         run: .venv/bin/python -m pytest acceptance/geco_frozen_export.py -v -rs -s --junitxml=geco-acceptance.xml
+      - name: Live predictor browser acceptance
+        if: ${{ !cancelled() }}
+        run: |
+          uv pip install --python .venv/bin/python playwright
+          .venv/bin/python -m pytest acceptance/geco_predictor_browser.py -v -rs -s --junitxml=geco-browser.xml
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -69,3 +74,5 @@ jobs:
           path: |
             resolved-dependencies.txt
             geco-acceptance.xml
+            geco-browser.xml
+            predictor-browser-*.png
