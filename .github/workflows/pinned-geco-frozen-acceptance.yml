@@ -8,16 +8,16 @@ on:
       geco_revision:
         description: Exact GeCo candidate SHA
         required: true
-        default: 8590eb2286d65ef9ee44b46ab729f17b9712ddd7
+        default: 848795f70a6f00636f329aa8568f763d2be40877
       phase:
         description: Acceptance phase
         type: choice
         options: [c4a, c4b]
-        default: c4a
+        default: c4b
       tree_forest_member:
         description: Candidate includes random forest support
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -28,9 +28,9 @@ jobs:
     timeout-minutes: 30
     env:
       TEAL_REVISION: 9391fb8c4761bd82da5159896f3750f5a8e90739
-      GECO_REVISION: ${{ inputs.geco_revision || '8590eb2286d65ef9ee44b46ab729f17b9712ddd7' }}
+      GECO_REVISION: ${{ inputs.geco_revision || '848795f70a6f00636f329aa8568f763d2be40877' }}
       TEAL_REAL_PREDICTOR_PHASE: ${{ inputs.phase || 'c4b' }}
-      TEAL_TREE_FOREST_MEMBER: ${{ inputs.tree_forest_member && '1' || '0' }}
+      TEAL_TREE_FOREST_MEMBER: ${{ github.event_name == 'push' && '1' || (inputs.tree_forest_member && '1' || '0') }}
       OPENBLAS_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
@@ -59,7 +59,7 @@ jobs:
           .venv/bin/python -c "import sklearn, geometric_coder, text_analysis_lab; print(sklearn.__version__, geometric_coder.__file__, text_analysis_lab.__file__)"
       - name: Run GeCo predictor regression modules
         working-directory: pinned-geco
-        run: ../.venv/bin/python -m pytest tests/test_generic_frozen_predictor.py tests/test_predictor_export.py -q -rs
+        run: ../.venv/bin/python -m pytest tests/test_generic_frozen_predictor.py tests/test_predictor_export.py tests/test_decision_tree_stacking.py tests/test_combined_predictor_configuration.py tests/test_configuration_identity.py tests/test_classifiers.py tests/test_aggregation_schema_migration.py tests/test_ui_settings_and_explicit_classifiers.py -q -rs
       - name: Execute actual exports
         run: .venv/bin/python -m pytest acceptance/geco_frozen_export.py -v -rs -s --junitxml=geco-acceptance.xml
       - uses: actions/upload-artifact@v7
