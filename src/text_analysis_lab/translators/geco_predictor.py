@@ -633,13 +633,14 @@ class GeCoPredictor(BaseTranslator):
     ) -> np.ndarray:
         if not member_probabilities:
             raise OperatorError("GeCoPredictor has no member probabilities to combine.")
-        matrix = np.column_stack(
-            [np.asarray(value, dtype=float) for value in member_probabilities]
-        )
-        if matrix.ndim != 2 or matrix.shape[0] == 0:
+        vectors = [np.asarray(value, dtype=float) for value in member_probabilities]
+        if len(vectors) != len(self.member_specs) or any(
+            value.ndim != 1 or value.shape != vectors[0].shape for value in vectors
+        ):
             raise ArtifactError(
-                "GeCoPredictor member probabilities must form a non-empty matrix."
+                "GeCoPredictor requires one aligned probability vector per member."
             )
+        matrix = np.column_stack(vectors)
         _validate_probabilities(matrix, name="member probabilities")
 
         if self.aggregation_kind == "single":
@@ -794,7 +795,16 @@ def _positive_probability(
     class_index, class_count = _positive_class_index(
         model, positive_class=positive_class, name=name
     )
+    if len(values.shape) != 2 or int(values.shape[0]) != int(expected_rows):
+        raise ArtifactError(
+            f"GeCoPredictor {name} requires a two-dimensional input matrix "
+            "with the expected number of rows."
+        )
     _validate_model_width(model, int(values.shape[1]), name=name)
+    # Many fitted estimators reject an otherwise valid zero-row matrix.
+    # Validate the fitted interface, class and width first; no inference is needed.
+    if int(expected_rows) == 0:
+        return np.empty(0, dtype=float)
     probabilities = np.asarray(model.predict_proba(values), dtype=float)
     if probabilities.shape != (int(expected_rows), class_count):
         raise ArtifactError(
@@ -812,6 +822,9 @@ def _positive_class_index(
     classes = np.asarray(model.classes_)
     if classes.ndim != 1 or not 1 <= len(classes) <= 2:
         raise OperatorError(f"GeCoPredictor {name} requires one-dimensional binary classes_.")
+    # Legacy v1 operators may contain one-class probability models, including
+    # committee assets. Normalized state does not distinguish their origin;
+    # retain replay compatibility (including worker cloning and asset loading).
     class_values = list(classes)
     matches = [
         index
