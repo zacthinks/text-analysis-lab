@@ -572,3 +572,120 @@ def test_bridge_stacker_positive_class_fallback(as_object, stacker_class):
     np.testing.assert_allclose(
         predictor.translate(first, second)["probability"], expected
     )
+
+
+@pytest.mark.parametrize("aggregation,kind", [
+    ("single", "single"),
+    ("mean", "arithmetic"), ("median", "arithmetic"),
+    ("minimum", "arithmetic"), ("maximum", "arithmetic"),
+    ("harmonic_mean", "arithmetic"), ("geometric_mean", "arithmetic"),
+    ("logistic_stack", "estimator"), ("decision_tree_stack", "estimator"),
+])
+@pytest.mark.parametrize("first_sparse", [False, True])
+def test_frozen_predictor_accepts_valid_zero_rows(aggregation, kind, first_sparse, monkeypatch):
+    X = np.array([[0.1, 0.2], [0.2, 0.3], [0.8, 0.9], [0.9, 0.8]])
+    y = np.array([0, 0, 1, 1])
+    forest = RandomForestClassifier(n_estimators=3, random_state=0).fit(X, y)
+    tree = DecisionTreeClassifier(random_state=0).fit(X[:, :1], y)
+    models = [forest] if kind == "single" else [forest, tree]
+    widths = [2] if kind == "single" else [2, 1]
+    stacker = None
+    if kind == "estimator":
+        meta = np.column_stack([forest.predict_proba(X)[:, 1],
+                                tree.predict_proba(X[:, :1])[:, 1]])
+        cls = LogisticRegression if aggregation == "logistic_stack" else DecisionTreeClassifier
+        stacker = cls(random_state=0).fit(meta, y)
+    predictor = GeCoPredictor(
+        models, source_specs=[{"source_index": i, "n_features": w} for i, w in enumerate(widths)],
+        member_specs=[{"source_index": i, "positive_class": 1} for i in range(len(models))],
+        aggregation=aggregation, aggregation_kind=kind, stacker=stacker,
+    )
+    inputs = [sparse.csr_matrix((0, 2)) if first_sparse else np.empty((0, 2))]
+    if kind != "single":
+        inputs.append(np.empty((0, 1)) if first_sparse else sparse.csr_matrix((0, 1)))
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("A zero-row prediction must not invoke an estimator")
+
+    for model in models + ([stacker] if stacker is not None else []):
+        monkeypatch.setattr(model, "predict_proba", forbid)
+        monkeypatch.setattr(model, "fit", forbid)
+    frame = predictor.translate(*inputs)
+    assert frame.shape == (0, 2)
+    assert list(frame.columns) == ["prediction", "probability"]
+    assert frame["prediction"].dtype == np.dtype("int64")
+    assert frame["probability"].dtype == np.dtype("float64")
+    packets = {f"source_{i}": _packet(f"source_{i}", x, []) for i, x in enumerate(inputs)}
+    output = predictor.translate_batch(
+        packets, mode="translate", request=TranslationRequest()
+    ).outputs["output"]
+    assert list(output["keys"].columns) == ["row_id"]
+    assert output["keys"].empty
+    pd.testing.assert_frame_equal(output["data"], frame)
+
+    with pytest.raises(ArtifactError, match="requires 2 features"):
+        predictor.translate(np.empty((0, 3)), *inputs[1:])
+    with pytest.raises(ArtifactError, match="two-dimensional"):
+        predictor.translate(np.empty(0), *inputs[1:])
+    if kind != "single":
+        with pytest.raises(ArtifactError, match="same number of rows"):
+            predictor.translate(inputs[0], np.ones((1, 1)))
+    unloaded = GeCoPredictor.from_json_state(predictor.to_json_state())
+    with pytest.raises(OperatorError, match="unavailable"):
+        unloaded.translate(*inputs)
+
+
+def test_zero_rows_still_validate_model_width_class_and_probability_vectors():
+    X = np.array([[0.1, 0.2], [0.8, 0.9]])
+    fitted = DecisionTreeClassifier(random_state=0).fit(X, [0, 1])
+    predictor = GeCoPredictor.single_classifier(fitted)
+    with pytest.raises(OperatorError, match="requires 2 features"):
+        predictor.translate(sparse.csr_matrix((0, 1)))
+    fitted.classes_ = np.array([2, 3])
+    with pytest.raises(OperatorError, match="positive_class"):
+        predictor.translate(np.empty((0, 2)))
+
+    committee = _predictor(aggregation="mean")
+    for invalid in ([np.empty(0)], [np.empty(0), np.empty(1)],
+                    [np.empty((0, 1)), np.empty(0)]):
+        with pytest.raises(ArtifactError, match="aligned probability vector"):
+            committee._combine_probabilities(invalid)
+
+
+@pytest.mark.parametrize("aggregation", ["single", "mean", "logistic_stack"])
+def test_historical_single_class_predictors_replay_after_normalization(tmp_path, aggregation):
+    # Old v1 operators accepted matching one-class members and stackers.
+    # Do not infer a new validation policy from normalized aggregation_kind.
+    X = np.array([[0.1], [0.9]])
+    single_class = DecisionTreeClassifier(random_state=0).fit(X, [1, 1])
+    models = [single_class] if aggregation == "single" else [single_class, _ColumnProbability(0)]
+    stacker = None
+    if aggregation == "logistic_stack":
+        stacker = DecisionTreeClassifier(random_state=0).fit(
+            np.array([[1.0, 0.1], [1.0, 0.9]]), [1, 1]
+        )
+    predictor = GeCoPredictor(
+        models, source_specs=[{"source_index": 0, "n_features": 1}],
+        member_specs=[{"source_index": 0, "positive_class": 1} for _ in models],
+        aggregation=aggregation, stacker=stacker,
+    )
+    expected = np.array([0.55, 0.95]) if aggregation == "mean" else np.ones(2)
+    old_state = predictor.to_json_state()
+    old_state.pop("aggregation_kind")
+    old_assets = dict(predictor.save_assets(tmp_path / "legacy"))
+    old_assets.pop("aggregation_kind")
+    legacy = GeCoPredictor.from_json_state(old_state)
+    legacy.load_assets(tmp_path / "legacy", old_assets)
+    legacy.save_to_dir(tmp_path / "normalized", operator_id="legacy")
+    restored = BaseOperator.load_from_dir(tmp_path / "normalized")
+    restored.save_intermediate_state(
+        tmp_path / "checkpoint", operator_id="legacy", mode="translate", route="parallel"
+    )
+    resumed = GeCoPredictor.load_intermediate_state(
+        tmp_path / "checkpoint", operator_id="legacy", mode="translate", route="parallel"
+    )
+    worker = resumed.make_translate_worker(mode="translate", request=TranslationRequest())
+    for candidate in (legacy, restored, resumed, worker):
+        assert candidate.to_json_state() == predictor.to_json_state()
+        np.testing.assert_allclose(candidate.translate(X)["probability"], expected)
+        assert candidate.translate(sparse.csr_matrix((0, 1))).shape == (0, 2)
