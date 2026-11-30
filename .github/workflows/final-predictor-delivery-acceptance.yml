@@ -1,0 +1,13 @@
+name: Final predictor delivery acceptance
+on:
+  push:
+    branches: [test/final-predictor-delivery-acceptance]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pinned:
+    uses: zacthinks/text-analysis-lab/.github/workflows/pinned-geco-frozen-acceptance.yml@060fd3aec8e150de211ef9a3ba9c884a5d2561a4
+    with:
+      geco_revision: 1f2e914bd4f4d2eeae1a79400f9b612f1ce4840e
+      teal_revision: 060fd3aec8e150de211ef9a3ba9c884a5d2561a4
