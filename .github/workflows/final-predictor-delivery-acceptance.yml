@@ -9,5 +9,5 @@ jobs:
   pinned:
     uses: zacthinks/text-analysis-lab/.github/workflows/pinned-geco-frozen-acceptance.yml@8063bdc5cc9b5683cbf5b5375f5c9ebf9b94ccf5
     with:
-      geco_revision: f43d5f489d158bba08f64aefe1b5e2949a51d647
+      geco_revision: ec94f6ee0343bfa30dd4d89d4e04e288cb7752ff
       teal_revision: 8063bdc5cc9b5683cbf5b5375f5c9ebf9b94ccf5
