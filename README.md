@@ -633,14 +633,21 @@ uv run teal geco path/to/teal-project coding --no-warmup
 The flag is passed to a compatible GeCo standard launch. Focus Coding has
 no UMAP preparation and retains its existing launch behavior.
 
-Selected human codes and fitted classifiers can be exported back into TeAL:
+Selected human codes and fitted classifiers or committees can be exported back into TeAL:
 
 ```python
 labels = geco.export_codes("code name")
-predictor = geco.export_classifier("classifier_name")
+refs = geco.predictors()
+ref = next(r for r in refs if r.kind == "committee" and r.name == "my committee")
+predictor = geco.export_predictor(ref)
+
+# Supply matching, key-aligned artifacts in the frozen source order.
+output = project.translate(predictor, [lexical_artifact, dense_artifact], batch_size=256)["output"]
 ```
 
-The frozen `GeCoPredictor` executes a binary probability classifier or an ordered committee of fitted probability classifiers. A committee can combine member probabilities using a supported fixed arithmetic rule or a fitted estimator exposing `predict_proba` and `classes_`. Neutral v1 exports may declare `aggregation_kind` (`single`, `arithmetic`, or `estimator`); for estimator aggregation, the algorithm identifier is provenance, not a TeAL execution choice. Member source routing, positive classes and the frozen threshold are preserved. TeAL does not train the members or the aggregator. Legacy v1 single, arithmetic and logistic-stacking exports remain readable; older TeAL builds may reject new aggregation identifiers. Fitted assets require a compatible Python/estimator environment, not arbitrary cross-version pickle compatibility.
+This example assumes a fitted two-source committee and corresponding artifacts. For a standalone classifier, select its classifier reference or use `geco.export_classifier("classifier_name")`. Export never trains; explicitly choose `allow_stale=True` for a valid retained stale procedure.
+
+The frozen `GeCoPredictor` executes a binary probability classifier or an ordered committee of fitted probability classifiers. A committee can combine member probabilities using a supported fixed arithmetic rule or a fitted estimator exposing `predict_proba` and `classes_`. Neutral v1 exports may declare `aggregation_kind` (`single`, `arithmetic`, or `estimator`); for estimator aggregation, the algorithm identifier is provenance, not a TeAL execution choice. Member source routing, positive classes and the frozen threshold are preserved. TeAL does not train the members or the aggregator. With GeCo 0.16.0 this supports individual random forests, arithmetic committees, and logistic or decision tree stacking through the same translator. Valid zero-row translator inputs preserve output schema without invoking estimators; malformed inputs and assets still fail validation. Legacy v1 single, arithmetic and logistic-stacking exports remain readable; older TeAL builds may reject new aggregation identifiers. Fitted assets require a compatible Python/estimator environment, not arbitrary cross-version pickle compatibility.
 
 For finite human-labeling tasks, TeAL can create a focused coding workspace with `project.geco.create_focus(...)`.
 
@@ -797,7 +804,7 @@ without running the work in the opening interpreter.
 
 ## Release compatibility and reproducibility
 
-TeAL's `geco` extra installs the optional GeCo integration; GeCo's standard install now includes its embedding software (no `geometric-coder[all]` extra). The TeAL development `uv` source override follows GeCo's `main` branch, so it must not be mistaken for an immutable release dependency lock. Before publishing this release, validate against the tagged GeCo v0.15.0 build as well as the documented native and delegated launch paths.
+TeAL's `geco` extra installs the optional GeCo integration; GeCo's standard install now includes its embedding software (no `geometric-coder[all]` extra). The TeAL development `uv` source override follows GeCo's `main` branch, so it must not be mistaken for an immutable release dependency lock. Use GeCo 0.16.0 for authoring decision tree committees and new frozen exports. Legacy predictor replay remains supported; the development source override does not guarantee the same dependency resolution as a released installation.
 
 A portable TeAL software lock currently covers CPU base/parallel environments only, not a GeCo/PyTorch/MPS/CUDA installation. Hardware drivers and external model weights must be provisioned and verified on the receiving machine. Managed environments and standalone dependency files may be re-created but are recorded as observed/unlocked unless separately resolved and verified under the portable specification contract.
 
