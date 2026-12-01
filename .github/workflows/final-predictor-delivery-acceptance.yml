@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   pinned:
-    uses: zacthinks/text-analysis-lab/.github/workflows/pinned-geco-frozen-acceptance.yml@8063bdc5cc9b5683cbf5b5375f5c9ebf9b94ccf5
+    uses: zacthinks/text-analysis-lab/.github/workflows/pinned-geco-frozen-acceptance.yml@e5cffab8a3d5156c79b448b4afe90f9ff02b69e4
     with:
-      geco_revision: ec94f6ee0343bfa30dd4d89d4e04e288cb7752ff
-      teal_revision: 8063bdc5cc9b5683cbf5b5375f5c9ebf9b94ccf5
+      geco_revision: 5479a5d77351a7593bc7412f24f5b7ca06df72f8
+      teal_revision: e5cffab8a3d5156c79b448b4afe90f9ff02b69e4
