@@ -2105,15 +2105,15 @@ def _geco_predictor_from_export(frozen: Any) -> GeCoPredictor:
     if aggregation_raw is None:
         aggregation = "single"
     elif isinstance(aggregation_raw, Mapping):
-        aggregation = str(aggregation_raw.get("kind", "single"))
+        aggregation = aggregation_raw.get("kind", "single")
     else:
-        aggregation = str(aggregation_raw)
+        aggregation = aggregation_raw
 
     stacker = _export_value(frozen, "stacker", None)
     # The current contract exposes one positive_class for the frozen predictor/stacker.
-    stacker_positive_class = _export_value(
-        frozen, "stacker_positive_class", _export_value(frozen, "positive_class", 1)
-    )
+    stacker_positive_class = _export_value(frozen, "stacker_positive_class", None)
+    if stacker_positive_class is None:
+        stacker_positive_class = _export_value(frozen, "positive_class", 1)
     threshold = float(_export_value(frozen, "threshold", 0.5))
     output_fields = _export_value(
         frozen, "output_fields", ("prediction", "probability")
@@ -2145,6 +2145,7 @@ def _geco_predictor_from_export(frozen: Any) -> GeCoPredictor:
         source_specs=source_specs,
         member_specs=member_specs,
         aggregation=aggregation,
+        aggregation_kind=_export_value(frozen, "aggregation_kind", None),
         stacker=stacker,
         stacker_positive_class=stacker_positive_class,
         threshold=threshold,

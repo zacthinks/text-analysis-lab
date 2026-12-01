@@ -1,0 +1,89 @@
+name: Pinned GeCo frozen predictor acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      geco_revision:
+        description: Exact 40-character GeCo commit SHA
+        required: true
+        type: string
+      teal_revision:
+        description: Exact 40-character TeAL commit SHA containing the acceptance fixture
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      geco_revision:
+        required: true
+        type: string
+      teal_revision:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  pinned-real-export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TEAL_REVISION: ${{ inputs.teal_revision }}
+      GECO_REVISION: ${{ inputs.geco_revision }}
+      TEAL_REAL_PREDICTOR_PHASE: c4b
+      TEAL_TREE_FOREST_MEMBER: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - name: Require immutable source revisions
+        shell: bash
+        run: |
+          [[ "$GECO_REVISION" =~ ^[0-9a-fA-F]{40}$ ]]
+          [[ "$TEAL_REVISION" =~ ^[0-9a-fA-F]{40}$ ]]
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TEAL_REVISION }}
+          path: pinned-teal
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: zacthinks/GeCo
+          ref: ${{ env.GECO_REVISION }}
+          path: pinned-geco
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.2.0
+      - name: Install exactly the candidate source trees
+        run: |
+          test "$(git -C pinned-teal rev-parse HEAD)" = "$TEAL_REVISION"
+          test "$(git -C pinned-geco rev-parse HEAD)" = "$GECO_REVISION"
+          printf 'TeAL %s\nGeCo %s\nPhase %s\n' "$TEAL_REVISION" "$GECO_REVISION" "$TEAL_REAL_PREDICTOR_PHASE"
+          uv python install 3.11
+          uv venv --python 3.11
+          uv pip install ./pinned-teal ./pinned-geco pytest==8.4.2
+          .venv/bin/python --version
+          uv pip freeze | tee resolved-dependencies.txt
+          .venv/bin/python -c "import sklearn, geometric_coder, text_analysis_lab; print(sklearn.__version__, geometric_coder.__file__, text_analysis_lab.__file__)"
+      - name: Run GeCo predictor regression modules
+        working-directory: pinned-geco
+        run: |
+          ../.venv/bin/python -m pytest tests/test_generic_frozen_predictor.py tests/test_predictor_export.py tests/test_decision_tree_stacking.py tests/test_combined_predictor_configuration.py tests/test_configuration_identity.py tests/test_classifiers.py tests/test_aggregation_schema_migration.py tests/test_ui_settings_and_explicit_classifiers.py tests/test_committee_lifecycle_review.py -q -rs --junitxml=../geco-regressions.xml
+      - name: Execute actual exports
+        run: .venv/bin/python -m pytest pinned-teal/acceptance/geco_frozen_export.py -v -rs -s --junitxml=geco-acceptance.xml
+      - name: Live predictor browser acceptance
+        if: ${{ !cancelled() }}
+        run: |
+          uv pip install --python .venv/bin/python playwright
+          uv pip freeze | tee browser-dependencies.txt
+          .venv/bin/python -m pytest pinned-geco/tests/test_predictor_browser.py -v -rs -s --junitxml=geco-browser.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pinned-geco-acceptance
+          path: |
+            resolved-dependencies.txt
+            browser-dependencies.txt
+            geco-regressions.xml
+            geco-acceptance.xml
+            geco-browser.xml
+            predictor-browser-*.png

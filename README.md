@@ -640,6 +640,8 @@ labels = geco.export_codes("code name")
 predictor = geco.export_classifier("classifier_name")
 ```
 
+The frozen `GeCoPredictor` executes a binary probability classifier or an ordered committee of fitted probability classifiers. A committee can combine member probabilities using a supported fixed arithmetic rule or a fitted estimator exposing `predict_proba` and `classes_`. Neutral v1 exports may declare `aggregation_kind` (`single`, `arithmetic`, or `estimator`); for estimator aggregation, the algorithm identifier is provenance, not a TeAL execution choice. Member source routing, positive classes and the frozen threshold are preserved. TeAL does not train the members or the aggregator. Legacy v1 single, arithmetic and logistic-stacking exports remain readable; older TeAL builds may reject new aggregation identifiers. Fitted assets require a compatible Python/estimator environment, not arbitrary cross-version pickle compatibility.
+
 For finite human-labeling tasks, TeAL can create a focused coding workspace with `project.geco.create_focus(...)`.
 
 ## External results

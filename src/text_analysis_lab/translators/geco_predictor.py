@@ -3,7 +3,7 @@
 ``GeCoPredictor`` is intentionally GeCo-specific. GeCo owns exploratory predictor
 construction and fitting; TeAL owns durable execution after GeCo exports a frozen
 prediction procedure. The initial implementation supports binary classifiers,
-fixed classifier committees, and logistic-stacking committees over one or more
+fixed classifier committees, and fitted estimator committees over one or more
 row-aligned sparse/dense TeAL matrix artifacts.
 """
 
@@ -56,7 +56,43 @@ _FIXED_AGGREGATIONS = {
     "harmonic_mean",
     "geometric_mean",
 }
-_SUPPORTED_AGGREGATIONS = {"single", *_FIXED_AGGREGATIONS, "logistic_stack"}
+
+
+def _normalize_aggregation(
+    aggregation: str | None, aggregation_kind: str | None
+) -> tuple[str, str]:
+    """Infer only documented legacy v1 names; explicit kind is structural."""
+    name = "single" if aggregation is None else aggregation
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("GeCoPredictor aggregation must be a nonempty identifier.")
+    if aggregation_kind is None:
+        if name == "single":
+            aggregation_kind = "single"
+        elif name in _FIXED_AGGREGATIONS:
+            aggregation_kind = "arithmetic"
+        elif name == "logistic_stack":
+            aggregation_kind = "estimator"
+        else:
+            raise ValueError(
+                f"Unsupported GeCoPredictor aggregation={name!r} without aggregation_kind."
+            )
+
+    if aggregation_kind == "single":
+        valid = name == "single"
+    elif aggregation_kind == "arithmetic":
+        valid = name in _FIXED_AGGREGATIONS
+    elif aggregation_kind == "estimator":
+        valid = name != "single" and name not in _FIXED_AGGREGATIONS
+    else:
+        raise ValueError(
+            f"Unsupported GeCoPredictor aggregation_kind={aggregation_kind!r}."
+        )
+    if not valid:
+        raise ValueError(
+            f"GeCoPredictor aggregation={name!r} contradicts "
+            f"aggregation_kind={aggregation_kind!r}."
+        )
+    return name, aggregation_kind
 
 
 class GeCoPredictor(BaseTranslator):
@@ -67,7 +103,7 @@ class GeCoPredictor(BaseTranslator):
 
     Version 1 supports binary classification procedures only. Every member consumes
     one sparse/dense source matrix and exposes ``predict_proba`` plus ``classes_``.
-    Fixed committees aggregate member probabilities; logistic-stacking committees
+    Fixed committees aggregate member probabilities; learned committees
     pass the ordered member-probability matrix through a fitted stacker.
     """
 
@@ -79,7 +115,7 @@ class GeCoPredictor(BaseTranslator):
         *,
         source_specs: Sequence[Mapping[str, Any]],
         member_specs: Sequence[Mapping[str, Any]],
-        aggregation: str = "single",
+        aggregation: str | None = "single",
         stacker: Any | None = None,
         stacker_positive_class: Any | None = 1,
         threshold: float = 0.5,
@@ -89,6 +125,7 @@ class GeCoPredictor(BaseTranslator):
         format_version: int = _FORMAT_VERSION,
         operator_id: str | None = None,
         _allow_unloaded_assets: bool = False,
+        aggregation_kind: str | None = None,
     ) -> None:
         super().__init__(operator_id=operator_id)
         self.format_version = int(format_version)
@@ -110,24 +147,16 @@ class GeCoPredictor(BaseTranslator):
         if not self.member_models:
             raise ValueError("GeCoPredictor requires at least one fitted member model.")
 
-        self.aggregation = str(aggregation)
-        if self.aggregation not in _SUPPORTED_AGGREGATIONS:
-            raise ValueError(
-                f"Unsupported GeCoPredictor aggregation={self.aggregation!r}; "
-                f"expected one of {sorted(_SUPPORTED_AGGREGATIONS)}."
-            )
-        if self.aggregation == "single" and len(self.member_models) != 1:
+        self.aggregation, self.aggregation_kind = _normalize_aggregation(
+            aggregation, aggregation_kind
+        )
+        if self.aggregation_kind == "single" and len(self.member_models) != 1:
             raise ValueError("aggregation='single' requires exactly one member model.")
-        if (
-            self.aggregation == "logistic_stack"
-            and stacker is None
-            and not _allow_unloaded_assets
-        ):
-            raise ValueError("aggregation='logistic_stack' requires a fitted stacker.")
-        if self.aggregation != "logistic_stack" and stacker is not None:
-            raise ValueError(
-                "A fitted stacker is valid only for aggregation='logistic_stack'."
-            )
+        if self.aggregation_kind == "estimator":
+            if stacker is None and not _allow_unloaded_assets:
+                raise ValueError("aggregation_kind='estimator' requires a fitted stacker.")
+        elif stacker is not None:
+            raise ValueError("A fitted stacker is valid only for aggregation_kind='estimator'.")
         self.stacker = stacker
         self.stacker_positive_class = _json_scalar(
             stacker_positive_class, name="stacker_positive_class"
@@ -153,10 +182,26 @@ class GeCoPredictor(BaseTranslator):
         self.stale_at_export = bool(stale_at_export)
 
         if not _allow_unloaded_assets:
-            for index, model in enumerate(self.member_models):
-                _require_probability_model(model, name=f"member {index}")
-            if self.aggregation == "logistic_stack":
-                _require_probability_model(self.stacker, name="stacker")
+            self._validate_assets(self.member_models, self.stacker)
+
+    def _validate_assets(self, models: Sequence[Any], stacker: Any) -> None:
+        if len(models) != len(self.member_specs):
+            raise OperatorError("GeCoPredictor member asset count does not match member specs.")
+        for index, (model, spec) in enumerate(zip(models, self.member_specs, strict=True)):
+            if spec.get("score_kind") not in (None, "probability"):
+                raise OperatorError(f"GeCoPredictor member {index} requires probability scores.")
+            name = f"member {index}"
+            _positive_class_index(model, positive_class=spec["positive_class"], name=name)
+            _validate_model_width(
+                model, self.source_specs[spec["source_index"]].get("n_features"), name=name
+            )
+        if self.aggregation_kind == "estimator":
+            _positive_class_index(
+                stacker, positive_class=self.stacker_positive_class, name="stacker"
+            )
+            _validate_model_width(stacker, len(models), name="stacker")
+        elif stacker is not None:
+            raise OperatorError("GeCoPredictor non-estimator aggregation has a stacker asset.")
 
     @classmethod
     def single_classifier(
@@ -199,6 +244,7 @@ class GeCoPredictor(BaseTranslator):
                 f"expected {len(self.source_specs)}, got {len(matrices)}."
             )
 
+        self._validate_assets(self.member_models, self.stacker)
         normalized: list[Any] = []
         n_rows: int | None = None
         for source_index, (matrix, spec) in enumerate(
@@ -374,6 +420,7 @@ class GeCoPredictor(BaseTranslator):
         _ = request
         if mode != "translate":
             raise OperatorError("GeCoPredictor workers support translate mode only.")
+        self._validate_assets(self.member_models, self.stacker)
         return GeCoPredictor(
             [
                 clone_estimator(
@@ -384,11 +431,12 @@ class GeCoPredictor(BaseTranslator):
             source_specs=self.source_specs,
             member_specs=self.member_specs,
             aggregation=self.aggregation,
+            aggregation_kind=self.aggregation_kind,
             stacker=(
                 clone_estimator(
                     _require_probability_model(self.stacker, name="stacker")
                 )
-                if self.aggregation == "logistic_stack"
+                if self.aggregation_kind == "estimator"
                 else None
             ),
             stacker_positive_class=self.stacker_positive_class,
@@ -405,6 +453,7 @@ class GeCoPredictor(BaseTranslator):
             "source_specs": [dict(spec) for spec in self.source_specs],
             "member_specs": [dict(spec) for spec in self.member_specs],
             "aggregation": self.aggregation,
+            "aggregation_kind": self.aggregation_kind,
             "stacker_positive_class": self.stacker_positive_class,
             "threshold": self.threshold,
             "output_semantics": dict(self.output_semantics),
@@ -424,12 +473,13 @@ class GeCoPredictor(BaseTranslator):
             member_specs, (str, bytes)
         ):
             raise OperatorError("GeCoPredictor member_specs state must be a sequence.")
-        aggregation = str(state.get("aggregation", "single"))
+        aggregation = state.get("aggregation", "single")
         return cls(
             [None] * len(member_specs),
             source_specs=source_specs,
             member_specs=member_specs,
             aggregation=aggregation,
+            aggregation_kind=state.get("aggregation_kind"),
             stacker=None,
             stacker_positive_class=state.get("stacker_positive_class", 1),
             threshold=float(state.get("threshold", 0.5)),
@@ -441,6 +491,7 @@ class GeCoPredictor(BaseTranslator):
         )
 
     def save_assets(self, assets_dir: Path) -> Mapping[str, Any]:
+        self._validate_assets(self.member_models, self.stacker)
         assets_dir.mkdir(parents=True, exist_ok=True)
         member_files: list[str] = []
         for index, model in enumerate(self.member_models):
@@ -448,8 +499,11 @@ class GeCoPredictor(BaseTranslator):
             filename = f"{_MEMBER_ASSET_PREFIX}{index:03d}.pkl"
             dump_estimator(assets_dir / filename, fitted)
             member_files.append(filename)
-        manifest: dict[str, Any] = {"member_files": member_files}
-        if self.aggregation == "logistic_stack":
+        manifest: dict[str, Any] = {
+            "member_files": member_files,
+            "aggregation_kind": self.aggregation_kind,
+        }
+        if self.aggregation_kind == "estimator":
             stacker = _require_probability_model(self.stacker, name="stacker")
             dump_estimator(assets_dir / _STACKER_ASSET, stacker)
             manifest["stacker_file"] = _STACKER_ASSET
@@ -468,18 +522,31 @@ class GeCoPredictor(BaseTranslator):
             raise OperatorError(
                 "GeCoPredictor member asset count does not match serialized member specs."
             )
-        self.member_models = [
-            load_estimator(assets_dir / filename) for filename in member_files
+        expected_files = [
+            f"{_MEMBER_ASSET_PREFIX}{index:03d}.pkl"
+            for index in range(len(self.member_specs))
         ]
-        if self.aggregation == "logistic_stack":
-            filename = manifest.get("stacker_file")
+        if member_files != expected_files:
+            raise OperatorError("GeCoPredictor member asset filenames are not in frozen order.")
+        if (
+            "aggregation_kind" in manifest
+            and manifest["aggregation_kind"] != self.aggregation_kind
+        ):
+            raise OperatorError("GeCoPredictor asset manifest contradicts aggregation_kind.")
+        filename = manifest.get("stacker_file")
+        if self.aggregation_kind == "estimator":
             if not isinstance(filename, str) or not filename:
-                raise OperatorError(
-                    "GeCoPredictor logistic stack is missing its stacker asset."
-                )
-            self.stacker = load_estimator(assets_dir / filename)
+                raise OperatorError("GeCoPredictor estimator is missing its stacker asset.")
+            stacker = load_estimator(assets_dir / filename)
         else:
-            self.stacker = None
+            if "stacker_file" in manifest:
+                raise OperatorError("GeCoPredictor non-estimator aggregation has a stacker asset.")
+            stacker = None
+        models = [load_estimator(assets_dir / filename) for filename in member_files]
+        self._validate_assets(models, stacker)
+        # Publish only after all assets have passed structural validation.
+        self.member_models = models
+        self.stacker = stacker
 
     def save_intermediate_state(
         self,
@@ -566,17 +633,26 @@ class GeCoPredictor(BaseTranslator):
     ) -> np.ndarray:
         if not member_probabilities:
             raise OperatorError("GeCoPredictor has no member probabilities to combine.")
-        matrix = np.column_stack(
-            [np.asarray(value, dtype=float) for value in member_probabilities]
-        )
-        if matrix.ndim != 2 or matrix.shape[0] == 0:
+        vectors = [np.asarray(value, dtype=float) for value in member_probabilities]
+        if len(vectors) != len(self.member_specs) or any(
+            value.ndim != 1 or value.shape != vectors[0].shape for value in vectors
+        ):
             raise ArtifactError(
-                "GeCoPredictor member probabilities must form a non-empty matrix."
+                "GeCoPredictor requires one aligned probability vector per member."
             )
+        matrix = np.column_stack(vectors)
         _validate_probabilities(matrix, name="member probabilities")
 
-        if self.aggregation == "single":
+        if self.aggregation_kind == "single":
             probability = matrix[:, 0]
+        elif self.aggregation_kind == "estimator":
+            probability = _positive_probability(
+                self.stacker,
+                matrix,
+                positive_class=self.stacker_positive_class,
+                expected_rows=matrix.shape[0],
+                name="stacker",
+            )
         elif self.aggregation == "mean":
             probability = np.mean(matrix, axis=1)
         elif self.aggregation == "median":
@@ -595,15 +671,6 @@ class GeCoPredictor(BaseTranslator):
             positive = np.all(matrix > 0.0, axis=1)
             probability = np.zeros(matrix.shape[0], dtype=float)
             probability[positive] = np.exp(np.mean(np.log(matrix[positive]), axis=1))
-        elif self.aggregation == "logistic_stack":
-            stacker = _require_probability_model(self.stacker, name="stacker")
-            probability = _positive_probability(
-                stacker,
-                matrix,
-                positive_class=self.stacker_positive_class,
-                expected_rows=matrix.shape[0],
-                name="stacker",
-            )
         else:  # pragma: no cover - guarded by constructor
             raise OperatorError(
                 f"Unsupported GeCoPredictor aggregation {self.aggregation!r}."
@@ -725,13 +792,40 @@ def _positive_probability(
     expected_rows: int,
     name: str,
 ) -> np.ndarray:
-    predict_proba = getattr(model, "predict_proba", None)
-    classes = getattr(model, "classes_", None)
-    if not callable(predict_proba) or classes is None:
-        raise OperatorError(
-            f"GeCoPredictor {name} must expose predict_proba(...) and fitted classes_."
+    class_index, class_count = _positive_class_index(
+        model, positive_class=positive_class, name=name
+    )
+    if len(values.shape) != 2 or int(values.shape[0]) != int(expected_rows):
+        raise ArtifactError(
+            f"GeCoPredictor {name} requires a two-dimensional input matrix "
+            "with the expected number of rows."
         )
-    class_values = list(np.asarray(classes).reshape(-1))
+    _validate_model_width(model, int(values.shape[1]), name=name)
+    # Many fitted estimators reject an otherwise valid zero-row matrix.
+    # Validate the fitted interface, class and width first; no inference is needed.
+    if int(expected_rows) == 0:
+        return np.empty(0, dtype=float)
+    probabilities = np.asarray(model.predict_proba(values), dtype=float)
+    if probabilities.shape != (int(expected_rows), class_count):
+        raise ArtifactError(
+            f"GeCoPredictor {name}.predict_proba(...) must return a two-dimensional "
+            "array with one row per input observation and one column per fitted class."
+        )
+    _validate_probabilities(probabilities, name=f"{name} probability")
+    return probabilities[:, class_index]
+
+
+def _positive_class_index(
+    model: Any, *, positive_class: Any, name: str
+) -> tuple[int, int]:
+    _require_probability_model(model, name=name)
+    classes = np.asarray(model.classes_)
+    if classes.ndim != 1 or not 1 <= len(classes) <= 2:
+        raise OperatorError(f"GeCoPredictor {name} requires one-dimensional binary classes_.")
+    # Legacy v1 operators may contain one-class probability models, including
+    # committee assets. Normalized state does not distinguish their origin;
+    # retain replay compatibility (including worker cloning and asset loading).
+    class_values = list(classes)
     matches = [
         index
         for index, value in enumerate(class_values)
@@ -742,20 +836,15 @@ def _positive_probability(
             f"GeCoPredictor {name} positive_class={positive_class!r} is not uniquely "
             f"present in classes_={class_values!r}."
         )
-    probabilities = np.asarray(predict_proba(values), dtype=float)
-    if probabilities.ndim != 2 or probabilities.shape[0] != int(expected_rows):
-        raise ArtifactError(
-            f"GeCoPredictor {name}.predict_proba(...) must return a two-dimensional "
-            "array with one row per input observation."
+    return matches[0], len(class_values)
+
+
+def _validate_model_width(model: Any, width: int | None, *, name: str) -> None:
+    fitted_width = getattr(model, "n_features_in_", None)
+    if width is not None and fitted_width is not None and fitted_width != width:
+        raise OperatorError(
+            f"GeCoPredictor {name} requires {fitted_width} features, got {width}."
         )
-    class_index = matches[0]
-    if class_index >= probabilities.shape[1]:
-        raise ArtifactError(
-            f"GeCoPredictor {name}.predict_proba(...) returned fewer columns than classes_."
-        )
-    result = probabilities[:, class_index]
-    _validate_probabilities(result, name=f"{name} probability")
-    return result
 
 
 def _validate_probabilities(values: Any, *, name: str) -> None:
