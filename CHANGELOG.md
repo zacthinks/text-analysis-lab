@@ -6,9 +6,30 @@ TeAL follows Semantic Versioning. Before 1.0, backward-incompatible public API c
 
 ## [Unreleased]
 
-No changes recorded after the v0.13.0 release candidate.
+No changes recorded after the v0.14.0 release candidate.
 
-## [0.13.0] - Unreleased (preparing)
+## [0.14.0] - Unreleased (preparing)
+
+### Added
+
+- **Generic frozen GeCo predictors** (#96): execute ordered fitted members through a single classifier, fixed arithmetic rule, or fitted probability aggregator. Structural `aggregation_kind` replaces learned algorithm-name dispatch, enabling decision tree stacking and random forest members from GeCo 0.16.0 without new TeAL training logic.
+- Preserve aggregation kind, member routing, positive classes, thresholds and provenance in saved operator state, assets, workers and checkpoints. Add pinned acceptance of actual linked exports and replay.
+
+### Fixed
+
+- Handle valid empty sparse/dense translator batches across standalone, arithmetic and learned predictors without estimator calls, while retaining class, width and alignment checks.
+- Resolve absent or null stacker positive class to the final positive class while preserving explicit zero.
+
+### Compatibility and limits
+
+- Neutral predictor format remains v1; legacy single, arithmetic and logistic states remain readable, including historically supported single-class replay. New GeCo committee exports require compatible probability models. Older TeAL may reject new aggregation forms.
+- Fitted assets require compatible Python and estimator environments; no universal cross-version serialization guarantee. TeAL executes the frozen procedure without retraining or establishing scientific validity.
+
+### Release notes
+
+- Tag after release-preparation checks pass. Pair with GeCo 0.16.0 for new authoring functionality.
+
+## [0.13.0] - 2026-11-24
 
 ### Added
 
@@ -29,7 +50,7 @@ No changes recorded after the v0.13.0 release candidate.
 
 - Preserve existing scientifically valid Projects, artifacts, frozen operator/device constraints, and historical work. The unused experimental mixed environment/platform registry is not a supported migration target.
 - Managed observed/unlocked environments, portable CPU locks, and external dependency-file installations have **different reproducibility guarantees**; none guarantees bit-identical numerical results or transfers scientific model weights.
-- Release preparation only: verify TeAL #94 is merged to `main`, exact-head CI, platform acceptance and linked GeCo smoke tests, version consistency, and build artifacts before publishing `v0.13.0`.
+- Published as [v0.13.0](https://github.com/zacthinks/text-analysis-lab/releases/tag/v0.13.0) on November 24, 2026.
 
 ## [0.12.2] - 2026-11-21
 
