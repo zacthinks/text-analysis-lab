@@ -37,6 +37,10 @@ class EnvironmentRegistryError(TeALError):
     """An interpreter observation or persisted registry record is invalid."""
 
 
+class InvalidEnvironmentError(EnvironmentRegistryError):
+    """Installed metadata cannot establish a complete software observation."""
+
+
 class EnvironmentNotFoundError(EnvironmentRegistryError, LookupError):
     """A selected environment is not registered with this project."""
 
@@ -70,28 +74,71 @@ def _canonical_json(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def _distribution_label(dist: metadata.Distribution) -> str:
+    """Local diagnostic label, without the host-specific directory path."""
+    basename = getattr(getattr(dist, "_path", None), "name", None)
+    return repr(basename) if isinstance(basename, str) else "<unknown distribution>"
+
+
 def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
-    name = str(dist.metadata.get("Name") or "").strip()
-    version = str(dist.version or "").strip()
+    location = getattr(dist, "_path", None)
+    if isinstance(location, Path) and location.name.endswith(".dist-info"):
+        try:
+            (location / "METADATA").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise InvalidEnvironmentError("missing METADATA") from None
+        except (OSError, UnicodeError):
+            raise InvalidEnvironmentError("unreadable METADATA") from None
+    try:
+        name = str(dist.metadata.get("Name") or "").strip()
+        version = str(dist.version or "").strip()
+    except (OSError, UnicodeError, TypeError, AttributeError):
+        raise InvalidEnvironmentError("unreadable distribution metadata") from None
     if not name or not version:
-        raise EnvironmentRegistryError(
-            "Cannot fingerprint an installed distribution with missing name/version."
+        missing = " and ".join(
+            field for field, value in (("Name", name), ("Version", version)) if not value
         )
+        raise InvalidEnvironmentError(f"missing {missing}")
+    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?", name):
+        raise InvalidEnvironmentError("invalid distribution Name")
+    try:
+        Version(version)
+    except InvalidVersion:
+        raise InvalidEnvironmentError("invalid distribution Version") from None
     record: dict[str, Any] = {
         "name": _NAME_SEPARATOR.sub("-", name).lower(),
         "version": version,
     }
-    direct_text = dist.read_text("direct_url.json")
+    try:
+        if isinstance(location, Path) and location.is_dir():
+            try:
+                direct_text = (location / "direct_url.json").read_text(encoding="utf-8")
+            except FileNotFoundError:
+                direct_text = None
+        else:
+            direct_text = dist.read_text("direct_url.json")
+    except (OSError, UnicodeError):
+        raise InvalidEnvironmentError("unreadable direct_url.json") from None
     if direct_text is None:
         return record
     try:
         direct = json.loads(direct_text)
         if not isinstance(direct, dict):
             raise ValueError("expected object")
-    except (ValueError, TypeError) as exc:
-        raise EnvironmentRegistryError(
-            f"Invalid direct_url.json for distribution {name!r}."
-        ) from exc
+    except (ValueError, TypeError):
+        raise InvalidEnvironmentError("malformed direct_url.json (expected JSON object)") from None
+    origin = direct.get("url")
+    if not isinstance(origin, str) or not origin:
+        raise InvalidEnvironmentError("direct_url.json has missing or invalid url")
+    try:
+        scheme = urlsplit(origin).scheme
+    except ValueError:
+        raise InvalidEnvironmentError("direct_url.json has malformed url") from None
+    if not scheme:
+        raise InvalidEnvironmentError("direct_url.json has malformed url")
+    for field in ("dir_info", "vcs_info", "archive_info"):
+        if field in direct and not isinstance(direct[field], dict):
+            raise InvalidEnvironmentError(f"direct_url.json has invalid {field}")
 
     # Never copy direct_url.url: it can contain tokens, credentials, or host paths.
     record["direct_install"] = True
@@ -115,8 +162,7 @@ def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
 
     # A file:// origin indicates a local installation; do not store or inspect
     # the host-specific path, which is not portable project identity.
-    origin = direct.get("url")
-    if isinstance(origin, str) and urlsplit(origin).scheme == "file":
+    if scheme == "file":
         record["local_install"] = True
     return record
 
@@ -179,11 +225,25 @@ def _installed_distributions() -> list[dict[str, Any]]:
     with _DISTRIBUTION_LOCK:
         signature = _distribution_metadata_signature()
         if _DISTRIBUTION_CACHE is None or _DISTRIBUTION_CACHE[0] != signature:
-            records = sorted(
-                (_distribution_record(dist) for dist in metadata.distributions()),
-                key=_canonical_json,
-            )
-            _DISTRIBUTION_CACHE = (signature, records)
+            records = []
+            problems = []
+            for dist in metadata.distributions():
+                try:
+                    records.append(_distribution_record(dist))
+                except InvalidEnvironmentError as exc:
+                    problems.append(f"{_distribution_label(dist)}: {exc}")
+            if problems:
+                # Never cache or register a partial inventory.
+                raise InvalidEnvironmentError(
+                    "Cannot establish a complete software environment observation:\n"
+                    + "\n".join(sorted(set(problems)))
+                    + "\nInspect these installed metadata entries using the current "
+                    "interpreter and package manager; repair/reinstall the affected "
+                    "packages or recreate/select a valid Python environment. "
+                    "No software environment fingerprint can be recorded until "
+                    "the installed metadata is valid."
+                )
+            _DISTRIBUTION_CACHE = (signature, sorted(records, key=_canonical_json))
         return [record.copy() for record in _DISTRIBUTION_CACHE[1]]
 
 
@@ -214,10 +274,13 @@ def observe_environment() -> dict[str, Any]:
         }
     except EnvironmentRegistryError:
         raise
-    except (OSError, ValueError, TypeError) as exc:
-        raise EnvironmentRegistryError(
-            "Unable to observe the opening Python environment."
-        ) from exc
+    except (OSError, ValueError, TypeError):
+        raise InvalidEnvironmentError(
+            "Unable to observe the Python environment: installed metadata could not "
+            "be read or parsed. Inspect the active interpreter and package installation; "
+            "repair the metadata or select a valid environment. No software "
+            "environment fingerprint can be recorded."
+        ) from None
 
 
 def _normalize_lock_manifest(value: Any, *, field: str | None = None) -> Any:
