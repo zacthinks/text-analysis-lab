@@ -811,6 +811,8 @@ class EnvironmentRegistry:
         Passing an observed_id makes this usable by a parent validating the
         independently probed *child*, not just its own opening interpreter.
         """
+        if first is None or second is None or observed_id is None:
+            return False
         first, second = self.resolve(first), self.resolve(second)
         observed_id = self.resolve(observed_id)
         if first == second:
@@ -847,9 +849,11 @@ class EnvironmentRegistry:
         silently become the current choice. Re-observe before accepting that
         alias so installed-package drift cannot exploit a historical mapping.
         """
-        if environment_id is None or self._opening_id is None:
+        if environment_id is None:
             return False
-        environment_id = self.resolve(environment_id)
+        environment_id = self.get(environment_id)["environment_id"]
+        if self._opening_id is None:
+            return False
         if environment_id == self._opening_id:
             return True
         if (environment_id != self._observed_id
@@ -898,7 +902,7 @@ class EnvironmentRegistry:
         Binding is not proof of readiness: each remote execution probes the
         executable's actual observation before any scientific work.
         """
-        environment_id = self.resolve(environment_id)
+        environment_id = self.get(environment_id)["environment_id"]
         path = Path(executable).expanduser().absolute()
         if not path.is_file() or not os.access(path, os.X_OK):
             raise EnvironmentRegistryError(
@@ -908,7 +912,7 @@ class EnvironmentRegistry:
 
     def bound_interpreter(self, environment_id: str) -> Path:
         """Return this session's executable, or reject an unbound/missing one."""
-        environment_id = self.resolve(environment_id)
+        environment_id = self.get(environment_id)["environment_id"]
         path = self._interpreter_bindings.get(environment_id)
         if path is None:
             # A Project records software identities, never machine-local paths.
@@ -1005,7 +1009,7 @@ class EnvironmentRegistry:
         R2 must provide that stronger verification before claiming exact rebuild.
         The physical platform is separately observed, not a required lock match.
         """
-        environment_id = self.resolve(environment_id)
+        environment_id = self.get(environment_id)["environment_id"]
         observed = normalize_environment(observe_environment())
         if self._observed_id is None or fingerprint_observation(observed) != self._catalog.get_environment(
             self._observed_id
