@@ -263,8 +263,15 @@ def launch(
     assert_port_available(host, port)
     # Identity, the execution contract, and persistence are verified before
     # the child can open the authoritative project or workspace.
-    executable = _verified_executable(project, environment, isolated=True)
+    probe_evidence: dict[str, Any] = {}
+    executable = _verified_executable(
+        project, environment, isolated=True, probe_evidence=probe_evidence,
+    )
     capability = _preflight_geco(project, name, executable, focus=focus)
+    if "execution_contract" not in probe_evidence:
+        expected = LEGACY_RELEASES[probe_evidence["teal_version"]][1]
+        if capability["source_digest"] != expected:
+            raise GeCoLaunchError("Unsupported historical GeCo launch implementation/source.")
     temp = tempfile.TemporaryDirectory(prefix="teal-geco-")
     directory = Path(temp.name)
     status = directory / "status.json"
@@ -327,11 +334,9 @@ def launch(
             raise GeCoLaunchError("Unexpected GeCo child status.")
         if record.get("source_digest") != capability["source_digest"]:
             raise GeCoLaunchError("GeCo child launch implementation changed after preflight.")
-        legacy = _check_probe(project, environment, record["probe"])
-        if legacy:
-            expected = LEGACY_RELEASES[record["probe"]["teal_version"]][1]
-            if record["source_digest"] != expected:
-                raise GeCoLaunchError("Unsupported historical GeCo launch implementation/source.")
+        _check_probe(project, environment, record["probe"])
+        if record["probe"] != probe_evidence:
+            raise GeCoLaunchError("GeCo child probe evidence changed after preflight.")
         url = record.get("url")
         bound_port = record.get("port")
         resolved_device = record.get("execution_device")
