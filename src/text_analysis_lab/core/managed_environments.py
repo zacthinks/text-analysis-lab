@@ -27,12 +27,7 @@ from text_analysis_lab.core.environments import (
     normalize_observed,
     register_observed,
 )
-from text_analysis_lab.core.child_compatibility import ChildCompatibilityError, check_contract
-from text_analysis_lab.core.secondary_coordinator import (
-    PROTOCOL_VERSION,
-    SecondaryCoordinatorError,
-    _run,
-)
+from text_analysis_lab.core.child_compatibility import LEGACY_RELEASES
 
 _SOURCE = "https://github.com/zacthinks/text-analysis-lab.git"
 _COMMIT = re.compile(r"^[a-f0-9]{40}$")
@@ -173,13 +168,17 @@ def _normalized_request(
     # install (which may itself be degenerate). Resolve the installed version
     # and available extras from the selected source, not the requesting build.
     version = None
+    current_source = teal is None
     if teal is None:
         teal = _local_source_commit()
         version = metadata.version("text-analysis-lab")
     elif isinstance(teal, str) and _COMMIT.fullmatch(teal):
+        # Preserve existing request keys for released immutable revisions.
+        version = next((v for v, entry in LEGACY_RELEASES.items() if entry[0] == teal), None)
         try:
             if teal == _local_source_commit():
                 version = metadata.version("text-analysis-lab")
+                current_source = True
         except (ManagedEnvironmentError, metadata.PackageNotFoundError):
             pass
     if not isinstance(teal, str) or not _COMMIT.fullmatch(teal):
@@ -187,7 +186,7 @@ def _normalized_request(
             "teal must be a 40-character Git commit; version-only references "
             "and moving branches are not reproducible."
         )
-    if version is not None:
+    if current_source:
         available = {
             re.sub(r"[-_.]+", "-", name.lower())
             for name in (metadata.metadata("text-analysis-lab").get_all("Provides-Extra") or [])
@@ -275,37 +274,29 @@ def _interpreter(directory: Path) -> Path:
 def _probe(executable: Path, request: dict[str, Any]) -> dict[str, Any]:
     if not executable.is_file():
         raise ManagedEnvironmentError("Managed interpreter is missing.")
+    # Inventory verification does not import the installed TeAL or require
+    # a particular execution protocol. An incompatible but valid installation
+    # remains inspectable; the operation/launch gate checks its capabilities.
+    output = _run_command(
+        [str(executable), "-I", str(Path(__file__).with_name("environment_metadata.py"))],
+        timeout=120,
+    )
     try:
-        exit_code, payload, stderr = _run(executable, "--probe", timeout=120, isolated=True)
-    except SecondaryCoordinatorError as exc:
-        raise ManagedEnvironmentError("Managed TeAL child probe could not complete.") from exc
-    if exit_code or payload is None:
-        raise ManagedEnvironmentError(f"Managed TeAL child probe failed: {stderr[-500:]}")
-    if payload.get("protocol_version") != PROTOCOL_VERSION:
-        raise ManagedEnvironmentError("Managed TeAL has an incompatible R1 protocol.")
-    try:
-        observed = normalize_observed(payload["observation"])
+        observed = normalize_observed(json.loads(output.splitlines()[-1]))
     except InvalidEnvironmentError as exc:
         raise ManagedEnvironmentError(f"Cannot verify managed installed inventory: {exc}") from exc
-    if observed["kind"] != "observed_unlocked":
-        raise ManagedEnvironmentError("Managed TeAL did not report installed software.")
-    if payload.get("environment_id") != "env_" + fingerprint_observation(observed):
-        raise ManagedEnvironmentError("Managed TeAL claimed identity differs from observed inventory.")
+    except (ValueError, IndexError, KeyError, TypeError) as exc:
+        raise ManagedEnvironmentError("Cannot verify managed installed inventory.") from exc
     if observed["python"]["version"] != request["python"]:
         raise ManagedEnvironmentError("Managed Python patch differs from the requested version.")
-    if (payload.get("teal_version") != observed["teal"]["version"]
-            or request["teal_version"] is not None
+    if (request["teal_version"] is not None
             and observed["teal"]["version"] != request["teal_version"]):
         raise ManagedEnvironmentError("Managed TeAL distribution version disagrees with the selected source/request.")
-    try:
-        check_contract(payload, observed)
-    except ChildCompatibilityError as exc:
-        raise ManagedEnvironmentError(str(exc)) from exc
-    teal_dist = next(
-        (row for row in observed["distributions"] if row["name"] == "text-analysis-lab"),
-        None,
-    )
-    if teal_dist is None or teal_dist.get("vcs_commit") != request["teal_commit"]:
+    teal_dists = [row for row in observed["distributions"] if row["name"] == "text-analysis-lab"]
+    if not teal_dists or any(
+        row.get("vcs") != "git" or row.get("vcs_commit") != request["teal_commit"]
+        for row in teal_dists
+    ):
         raise ManagedEnvironmentError("Managed TeAL immutable Git revision was not verified.")
     if request["teal_extras"]:
         raw = _run_command([
@@ -314,7 +305,10 @@ def _probe(executable: Path, request: dict[str, Any]) -> dict[str, Any]:
             "print(json.dumps(metadata('text-analysis-lab').get_all('Provides-Extra') or []))",
         ], timeout=60)
         try:
-            available = {re.sub(r"[-_.]+", "-", item.lower()) for item in json.loads(raw)}
+            extras = json.loads(raw.splitlines()[-1])
+            if not isinstance(extras, list) or not all(isinstance(item, str) for item in extras):
+                raise ValueError("invalid extras metadata")
+            available = {re.sub(r"[-_.]+", "-", item.lower()) for item in extras}
         except (ValueError, TypeError, AttributeError) as exc:
             raise ManagedEnvironmentError("Cannot verify selected TeAL extras.") from exc
         unknown = set(request["teal_extras"]) - available
