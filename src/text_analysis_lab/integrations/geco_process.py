@@ -9,18 +9,20 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from contextlib import suppress
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
+from text_analysis_lab.core.child_compatibility import LEGACY_RELEASES, source_digest_valid
 from text_analysis_lab.core.secondary_coordinator import (
     _check_probe, _probe_payload, _verified_executable,
 )
@@ -189,6 +191,69 @@ class ChildGeCoServer:
         self.close()
 
 
+# Probe the selected child's real GeCo capabilities without opening either
+# persisted project. The launcher then correlates readiness with this child,
+# not with the parent's installed source.
+_GECO_CAPABILITY_PROBE = r"""
+import json
+from text_analysis_lab.integrations import geco, geco_process
+from geometric_coder.storage.database import SCHEMA_VERSION
+coder = geco._load_geometric_coder()
+print(json.dumps({
+    "protocol": geco_process._PROTOCOL,
+    "link_schema": geco._LINK_SCHEMA_VERSION,
+    "database_schema": SCHEMA_VERSION,
+    "source_digest": geco_process._source_digest(),
+    "explore": callable(getattr(coder, "launch", None)),
+    "focus": callable(getattr(coder, "launch_focus_coder", None)),
+}))
+"""
+
+
+def _preflight_geco(project: Project, name: str, executable: Path, *, focus: bool) -> dict[str, Any]:
+    """Inspect actual selected launch capability and on-disk schema read-only."""
+    try:
+        result = subprocess.run(
+            [str(executable), "-I", "-c", _GECO_CAPABILITY_PROBE],
+            capture_output=True, text=True, timeout=60, check=False,
+            env={k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}},
+        )
+        if result.returncode:
+            raise GeCoLaunchError(
+                f"Selected environment lacks compatible GeCo launch capabilities: {result.stderr[-2000:]}"
+            )
+        capability = json.loads(result.stdout.strip())
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise GeCoLaunchError("Unable to verify selected GeCo launch capabilities.") from exc
+    if (
+        not isinstance(capability, dict)
+        or type(capability.get("protocol")) is not int
+        or capability["protocol"] != _PROTOCOL
+        or type(capability.get("link_schema")) is not int
+        or type(capability.get("database_schema")) is not int
+        or not source_digest_valid(capability.get("source_digest"))
+        or capability.get("focus" if focus else "explore") is not True
+    ):
+        raise GeCoLaunchError("Incompatible selected GeCo launch protocol or capability.")
+    manifest = project.geco._read_manifest(name)
+    if manifest["schema_version"] != capability["link_schema"]:
+        raise GeCoLaunchError("Incompatible linked workspace descriptor schema in selected environment.")
+    workspace = project.geco._workspace_path_from_manifest(manifest)
+    database = workspace / "project.sqlite3"
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            row = con.execute("SELECT schema_version FROM project WHERE project_id=1").fetchone()
+    except sqlite3.Error as exc:
+        raise GeCoLaunchError("Cannot verify persisted GeCo workspace database schema.") from exc
+    if row is None or type(row[0]) is not int or row[0] != capability["database_schema"]:
+        raise GeCoLaunchError(
+            f"Incompatible GeCo database schema {None if row is None else row[0]!r}; "
+            f"selected child supports {capability['database_schema']}. "
+            "No workspace migration was attempted; select a compatible environment."
+        )
+    return capability
+
+
 def launch(
     project: Project, name: str, *, environment: str,
     focus: bool, host: str, port: int | None, warmup: bool, device: str | None,
@@ -196,8 +261,10 @@ def launch(
 ) -> ChildGeCoServer:
     """Start, verify, and own exactly one child server."""
     assert_port_available(host, port)
-    # This verifies actual installed inventory and compatible R1 TeAL source.
+    # Identity, the execution contract, and persistence are verified before
+    # the child can open the authoritative project or workspace.
     executable = _verified_executable(project, environment, isolated=True)
+    capability = _preflight_geco(project, name, executable, focus=focus)
     temp = tempfile.TemporaryDirectory(prefix="teal-geco-")
     directory = Path(temp.name)
     status = directory / "status.json"
@@ -258,9 +325,13 @@ def launch(
             )
         if record.get("status") != "ready":
             raise GeCoLaunchError("Unexpected GeCo child status.")
-        if record.get("source_digest") != _source_digest():
-            raise GeCoLaunchError("GeCo child has incompatible TeAL launch source.")
-        _check_probe(project, environment, record["probe"])
+        if record.get("source_digest") != capability["source_digest"]:
+            raise GeCoLaunchError("GeCo child launch implementation changed after preflight.")
+        legacy = _check_probe(project, environment, record["probe"])
+        if legacy:
+            expected = LEGACY_RELEASES[record["probe"]["teal_version"]][1]
+            if record["source_digest"] != expected:
+                raise GeCoLaunchError("Unsupported historical GeCo launch implementation/source.")
         url = record.get("url")
         bound_port = record.get("port")
         resolved_device = record.get("execution_device")
