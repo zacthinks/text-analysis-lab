@@ -167,21 +167,55 @@ def verify_persistence(
         # The released child still owns all normal frozen-operator, checkpoint,
         # writer and exclusive-operation validation and the parent's completed
         # attempt/request correlation checks remain mandatory.
-    # The released catalog and integrated catalog have the same required SQL
-    # shape. Compare against a fresh catalog, never run DDL on the project.
+    _verify_catalog_persistence(project.storage.catalog_db_path)
+
+
+def _verify_catalog_persistence(database: Path) -> None:
+    """Check the audited catalog contract, including lazily created ID state.
+
+    The released and integrated catalog initializer and transactional ID
+    allocator have identical DDL. The allocator creates id_counters only on
+    the first allocation; an empty ProjectCatalog alone is not the contract
+    for an already-used project. Exercise the real allocator in scratch
+    storage, never against the authoritative database.
+    """
     from text_analysis_lab.core.catalog import ProjectCatalog
+    from text_analysis_lab.core.ids import next_id
+
     with tempfile.TemporaryDirectory(prefix="teal-catalog-contract-") as directory:
-        reference = ProjectCatalog(Path(directory))
+        root = Path(directory)
+        reference = ProjectCatalog(root / "catalog")
         try:
-            expected = _catalog_shape(reference.con)
+            required = _catalog_shape(reference.con)
+            next_id(root / "manifest.json", "artifact")
+            allocated = _catalog_shape(reference.con)
         finally:
             reference.close()
-    uri = project.storage.catalog_db_path.resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as connection:
-        actual = _catalog_shape(connection)
-    # SQLite Row instances from ProjectCatalog are converted consistently.
-    if actual != expected:
+    uri = database.resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            actual = _catalog_shape(connection)
+    except sqlite3.Error as exc:
+        raise ChildCompatibilityError("Cannot inspect historical TeAL catalog schema.") from exc
+
+    # The allocator can safely initialize an absent table using the recorded
+    # manifest counts and maximum persisted IDs. If present, its structure
+    # must match the actual shared allocator contract; never ignore it.
+    expected = required["tables"].copy()
+    if "id_counters" in actual["tables"]:
+        expected["id_counters"] = allocated["tables"]["id_counters"]
+
+    missing = sorted(set(expected) - set(actual["tables"]))
+    unexpected = sorted(set(actual["tables"]) - set(expected))
+    incompatible = sorted(
+        table for table in set(expected) & set(actual["tables"])
+        if actual["tables"][table] != expected[table]
+    )
+    trigger_mismatch = actual["triggers"] != required["triggers"]
+    if missing or unexpected or incompatible or trigger_mismatch:
         raise ChildCompatibilityError(
-            "Incompatible TeAL catalog persistence schema for historical child; "
+            "Incompatible TeAL catalog persistence schema for historical child "
+            f"(missing tables={missing}, unexpected tables={unexpected}, "
+            f"incompatible tables={incompatible}, triggers differ={trigger_mismatch}); "
             "no child was started and no migration was attempted."
         )
