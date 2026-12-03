@@ -615,7 +615,6 @@ class EnvironmentRegistry:
         if type(require_valid_environment) is not bool:
             raise TypeError("require_valid_environment must be a bool.")
         self._catalog = catalog
-        self._observed_id: str | None = None
         self._opening_id: str | None = None
         self._default_id: str | None = None
         self._explicit_default = False
@@ -630,17 +629,16 @@ class EnvironmentRegistry:
             observed = normalize_observed(observe_environment())
         except InvalidEnvironmentError as exc:
             self._invalid_observation = exc
-            self._observed_id = self._opening_id = None
+            self._opening_id = None
             if not self._explicit_default:
                 self._default_id = None
             self._sync_local_context()
             return
         self._invalid_observation = None
         fingerprint = fingerprint_observation(observed)
-        if self._observed_id == "env_" + fingerprint:
+        if self._opening_id == "env_" + fingerprint:
             return
-        self._observed_id = self.register_observed(observed)
-        self._opening_id = self._observed_id
+        self._opening_id = self.register_observed(observed)
         if not self._explicit_default:
             self._default_id = self._opening_id
         self._sync_local_context()

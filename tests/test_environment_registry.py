@@ -444,3 +444,33 @@ def test_real_independent_venv_opening_is_a_distinct_observation(tmp_path, monke
     with Project.open(project_path) as project:
         assert project.environments.get(child_id)["environment_id"] == child_id
         assert project.environments.default["environment_id"] == parent_id
+
+
+def test_strict_observation_registration_and_executor_verification(tmp_path, simulated):
+    from text_analysis_lab.core.environments import InvalidEnvironmentError
+    with Project.create(tmp_path / "strict", "strict") as project:
+        actual = simulated["value"]
+        original = project.environments.opening_id
+        assert project.environments.register_observed(actual) == original
+        assert project.environments.verify_observed_executor(original, actual, original) == env_module.normalize_environment(actual)
+        bad = json.loads(json.dumps(actual))
+        bad["distributions"].append({"name": "SAMPLE", "version": "99"})
+        with pytest.raises(InvalidEnvironmentError, match="Conflicting"):
+            project.environments.register_observed(bad)
+        assert len(project.environments.list()) == 1
+        bad = json.loads(json.dumps(actual))
+        bad["teal"]["version"] = "9"
+        with pytest.raises(InvalidEnvironmentError, match="disagrees"):
+            project.environments.register_observed(bad)
+        changed = observation("B")
+        changed_id = project.environments.register_observed(changed)
+        assert changed_id != original
+        with pytest.raises(env_module.EnvironmentRegistryError, match="claimed"):
+            project.environments.verify_observed_executor(original, changed, original)
+        with pytest.raises(env_module.EnvironmentRegistryError, match="changed"):
+            project.environments.verify_observed_executor(original, changed, changed_id)
+        absent = json.loads(json.dumps(actual))
+        absent["distributions"] = [r for r in absent["distributions"] if r["name"] != "text-analysis-lab"]
+        absent["teal"]["version"] = "0+unknown"
+        assert project.environments.register_observed(absent) not in {original, changed_id}
+        assert len(project.environments.list()) == 3

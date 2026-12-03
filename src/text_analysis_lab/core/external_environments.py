@@ -23,6 +23,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from text_analysis_lab.core import managed_environments as managed
 from text_analysis_lab.core.environments import (
     fingerprint_observation,
+    _canonical_json,
     normalize_observed,
     register_observed,
 )
