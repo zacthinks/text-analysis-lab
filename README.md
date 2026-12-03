@@ -245,6 +245,23 @@ result = outputs["output"]
 
 `project.translate(...)` always returns a mapping from output label to Artifact, including for single-output translators.
 
+For fixed numeric strata, use explicit edges and labels. The output retains the prediction table's keys and owns only the new stratum data field:
+
+```python
+strata = project.translate(
+    tr.NumericBinner(
+        field="probability", bins=[0, .2, .4, .6, .8, 1],
+        labels=[1, 2, 3, 4, 5], output_field="stratum", include_lowest=True,
+    ),
+    predictions, alias="five_strata",
+)["output"]
+audit = project.probability_sample(
+    documents, n=50, strata=strata, allocation="equal", random_state=42,
+)
+```
+
+The documents and predictions must have the same population keys, and each stratum must have enough cases for the requested allocation. Bins are right-closed by default; `right=False` selects left-closed intervals. Missing, infinite and out-of-range values produce null labels, which probability sampling rejects rather than silently omitting units. Labels must be unique and homogeneous scalar strings, integers, floats or booleans. Numeric inputs and edges use float64; integers not exactly representable as float64 are rejected.
+
 Translators span preprocessing, linguistic processing, representations, statistical models, and custom operations. Browse the built-in classes by task (some appear in more than one family):
 
 <details>
@@ -256,6 +273,7 @@ Translators span preprocessing, linguistic processing, representations, statisti
 - `PatternExtractor`
 - `DelimiterDecomposer`
 - `TextLength`
+- `NumericBinner`
 - `FunctionMapper`
 
 </details>
