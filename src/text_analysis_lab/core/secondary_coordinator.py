@@ -211,7 +211,7 @@ def _run(
 def _verified_executable(
     project: Project, selected: str, *, isolated: bool = False,
     resume: bool = False, probe_evidence: dict[str, Any] | None = None,
-    operation: str = "translate",
+    operation: str = "translate", operation_id: str | None = None,
 ) -> Path:
     executable = project.environments.bound_interpreter(selected)
     exit_code, payload, stderr = _run(
@@ -224,7 +224,7 @@ def _verified_executable(
         )
     legacy = _check_probe(project, selected, payload, operation="resume" if resume else operation)
     try:
-        verify_persistence(project, selected, legacy=legacy, resume=resume)
+        verify_persistence(project, selected, legacy=legacy, resume=resume, operation_id=operation_id)
     except ChildCompatibilityError as exc:
         raise SecondaryCoordinatorError(str(exc)) from exc
     if probe_evidence is not None:
@@ -500,7 +500,10 @@ def _delegate(
     *, expected_operation_id: str | None = None, legacy_resume: bool = False,
 ) -> Mapping[str, Any]:
     _validate_request(message)
-    executable = _verified_executable(project, selected, resume=message["kind"] == "resume")
+    executable = _verified_executable(
+        project, selected, resume=message["kind"] == "resume",
+        operation_id=expected_operation_id,
+    )
     request_id = message["request_id"]
     try:
         exit_code, response, stderr = _run(executable, "--run", message)
