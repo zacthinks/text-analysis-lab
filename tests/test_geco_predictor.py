@@ -360,11 +360,19 @@ def test_export_predictor_name_and_reference_have_identical_results(kind):
         assert new.threshold == old.threshold == 0.7
         assert new.aggregation == old.aggregation
         assert new.stale_at_export is True
-        packet = _packet("source_0", np.array([[0.2], [0.9]]), [10, 20])
-        # Identical retained estimator and source routing; no fit method exists.
-        np.testing.assert_allclose(
-            new.models[0].predict_proba(packet.data["matrix"]),
-            old.models[0].predict_proba(packet.data["matrix"]),
+        inputs = {
+            "source_0": _packet("source_0", np.array([[0.2], [0.9]]), [10, 20])
+        }
+        # Compare full translated output, not just the raw retained estimator.
+        old_result = old.translate_batch(
+            inputs, mode="translate", request=TranslationRequest()
+        )
+        new_result = new.translate_batch(
+            inputs, mode="translate", request=TranslationRequest()
+        )
+        pd.testing.assert_frame_equal(
+            new_result.outputs["output"]["data"],
+            old_result.outputs["output"]["data"],
         )
     assert calls == [False, False, True, True, True]
 
