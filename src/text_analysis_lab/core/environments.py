@@ -37,6 +37,10 @@ class EnvironmentRegistryError(TeALError):
     """An interpreter observation or persisted registry record is invalid."""
 
 
+class InvalidEnvironmentError(EnvironmentRegistryError):
+    """Installed metadata cannot establish a complete software observation."""
+
+
 class EnvironmentNotFoundError(EnvironmentRegistryError, LookupError):
     """A selected environment is not registered with this project."""
 
@@ -70,53 +74,142 @@ def _canonical_json(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def _distribution_label(dist: metadata.Distribution) -> str:
+    """Local diagnostic label, without the host-specific directory path."""
+    basename = getattr(getattr(dist, "_path", None), "name", None)
+    return repr(basename) if isinstance(basename, str) else "<unknown distribution>"
+
+
 def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
-    name = str(dist.metadata.get("Name") or "").strip()
-    version = str(dist.version or "").strip()
+    location = getattr(dist, "_path", None)
+    if isinstance(location, Path) and location.name.endswith(".dist-info"):
+        try:
+            (location / "METADATA").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise InvalidEnvironmentError("missing METADATA") from None
+        except (OSError, UnicodeError):
+            raise InvalidEnvironmentError("unreadable METADATA") from None
+    try:
+        name = str(dist.metadata.get("Name") or "").strip()
+        try:
+            version = str(dist.version or "").strip()
+        except KeyError:
+            # The importlib_metadata backport raises for an absent Version;
+            # the stdlib implementation may return None. Diagnose both alike
+            # without retaining the exception's potentially host-specific path.
+            version = ""
+    except (OSError, UnicodeError, TypeError, AttributeError):
+        raise InvalidEnvironmentError("unreadable distribution metadata") from None
     if not name or not version:
-        raise EnvironmentRegistryError(
-            "Cannot fingerprint an installed distribution with missing name/version."
+        missing = " and ".join(
+            field for field, value in (("Name", name), ("Version", version)) if not value
         )
+        raise InvalidEnvironmentError(f"missing {missing}")
+    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?", name):
+        raise InvalidEnvironmentError("invalid distribution Name")
+    try:
+        Version(version)
+    except InvalidVersion:
+        raise InvalidEnvironmentError("invalid distribution Version") from None
     record: dict[str, Any] = {
         "name": _NAME_SEPARATOR.sub("-", name).lower(),
         "version": version,
     }
-    direct_text = dist.read_text("direct_url.json")
+    try:
+        if isinstance(location, Path) and location.is_dir():
+            try:
+                direct_text = (location / "direct_url.json").read_text(encoding="utf-8")
+            except FileNotFoundError:
+                direct_text = None
+        else:
+            direct_text = dist.read_text("direct_url.json")
+    except (OSError, UnicodeError):
+        raise InvalidEnvironmentError("unreadable direct_url.json") from None
     if direct_text is None:
         return record
     try:
         direct = json.loads(direct_text)
         if not isinstance(direct, dict):
             raise ValueError("expected object")
-    except (ValueError, TypeError) as exc:
-        raise EnvironmentRegistryError(
-            f"Invalid direct_url.json for distribution {name!r}."
-        ) from exc
+    except (ValueError, TypeError):
+        raise InvalidEnvironmentError("malformed direct_url.json (expected JSON object)") from None
+    origin = direct.get("url")
+    if not isinstance(origin, str) or not origin:
+        raise InvalidEnvironmentError("direct_url.json has missing or invalid url")
+    try:
+        scheme = urlsplit(origin).scheme
+    except ValueError:
+        raise InvalidEnvironmentError("direct_url.json has malformed url") from None
+    if not scheme or any(ord(char) < 32 for char in origin):
+        raise InvalidEnvironmentError("direct_url.json has malformed url")
+    if scheme in {"http", "https", "ssh", "git"} and not urlsplit(origin).hostname:
+        raise InvalidEnvironmentError("direct_url.json has missing URL host")
+    origin_fields = ("dir_info", "vcs_info", "archive_info")
+    present = [field for field in origin_fields if field in direct]
+    if len(present) != 1:
+        raise InvalidEnvironmentError(
+            "direct_url.json requires exactly one of dir_info, vcs_info or archive_info"
+        )
+    field = present[0]
+    if not isinstance(direct[field], dict):
+        raise InvalidEnvironmentError(f"direct_url.json has invalid {field}")
+    if "subdirectory" in direct and (
+        not isinstance(direct["subdirectory"], str) or not direct["subdirectory"]
+    ):
+        raise InvalidEnvironmentError("direct_url.json has invalid subdirectory")
 
     # Never copy direct_url.url: it can contain tokens, credentials, or host paths.
     record["direct_install"] = True
     dir_info = direct.get("dir_info")
     if isinstance(dir_info, dict):
-        record["editable"] = bool(dir_info.get("editable", False))
+        if scheme != "file":
+            raise InvalidEnvironmentError("direct_url.json directory origin requires a file URL")
+        editable = dir_info.get("editable", False)
+        if type(editable) is not bool:
+            raise InvalidEnvironmentError("direct_url.json has invalid editable flag")
+        record["editable"] = editable
     vcs_info = direct.get("vcs_info")
     if isinstance(vcs_info, dict):
-        vcs_type = str(vcs_info.get("vcs", ""))
-        if vcs_type in {"git", "hg", "svn", "bzr"}:
-            record["vcs"] = vcs_type
-        commit = str(vcs_info.get("commit_id", ""))
+        vcs_type = vcs_info.get("vcs")
+        commit = vcs_info.get("commit_id")
+        if not isinstance(vcs_type, str) or vcs_type not in {"git", "hg", "svn", "bzr"}:
+            raise InvalidEnvironmentError("direct_url.json has missing or unsupported VCS")
+        if not isinstance(commit, str) or not commit.strip():
+            raise InvalidEnvironmentError("direct_url.json has missing or invalid commit ID")
+        if "requested_revision" in vcs_info and (
+            not isinstance(vcs_info["requested_revision"], str)
+            or not vcs_info["requested_revision"]
+        ):
+            raise InvalidEnvironmentError("direct_url.json has invalid requested revision")
+        record["vcs"] = vcs_type
+        if vcs_type in {"git", "hg"} and not _SAFE_COMMIT.fullmatch(commit):
+            raise InvalidEnvironmentError("direct_url.json has malformed VCS commit ID")
         if _SAFE_COMMIT.fullmatch(commit):
             record["vcs_commit"] = commit.lower()
     archive_info = direct.get("archive_info")
     if isinstance(archive_info, dict):
+        if "hash" in archive_info:
+            legacy_hash = archive_info["hash"]
+            if not isinstance(legacy_hash, str) or not re.fullmatch(
+                r"[a-zA-Z0-9_-]+=[a-fA-F0-9]+", legacy_hash
+            ):
+                raise InvalidEnvironmentError("direct_url.json has malformed archive hash")
+            if legacy_hash.startswith("sha256=") and len(legacy_hash.split("=", 1)[1]) != 64:
+                raise InvalidEnvironmentError("direct_url.json has malformed SHA-256")
         hashes = archive_info.get("hashes")
-        if isinstance(hashes, dict) and isinstance(hashes.get("sha256"), str):
-            if re.fullmatch(r"[a-fA-F0-9]{64}", hashes["sha256"]):
+        if "hashes" in archive_info and not isinstance(hashes, dict):
+            raise InvalidEnvironmentError("direct_url.json has invalid archive hashes")
+        if isinstance(hashes, dict):
+            if any(not isinstance(value, str) or not value for value in hashes.values()):
+                raise InvalidEnvironmentError("direct_url.json has invalid archive hash")
+            if "sha256" in hashes:
+                if not re.fullmatch(r"[a-fA-F0-9]{64}", hashes["sha256"]):
+                    raise InvalidEnvironmentError("direct_url.json has malformed SHA-256")
                 record["archive_sha256"] = hashes["sha256"].lower()
 
     # A file:// origin indicates a local installation; do not store or inspect
     # the host-specific path, which is not portable project identity.
-    origin = direct.get("url")
-    if isinstance(origin, str) and urlsplit(origin).scheme == "file":
+    if scheme == "file":
         record["local_install"] = True
     return record
 
@@ -153,7 +246,14 @@ def _distribution_metadata_signature() -> tuple[Any, ...]:
                 if not child.name.endswith((".dist-info", ".egg-info")):
                     continue
                 directory = Path(child.path)
-                info = directory.stat()
+                try:
+                    info = directory.stat()
+                except OSError:
+                    raise InvalidEnvironmentError(
+                        f"{child.name!r}: installed metadata location is unreadable. "
+                        "Inspect or repair the affected installation; no environment "
+                        "fingerprint can be recorded."
+                    ) from None
                 files = []
                 if child.is_dir():
                     for name in ("METADATA", "PKG-INFO", "direct_url.json"):
@@ -162,6 +262,12 @@ def _distribution_metadata_signature() -> tuple[Any, ...]:
                             files.append((name, part.st_mtime_ns, part.st_ctime_ns, part.st_size))
                         except FileNotFoundError:
                             files.append((name, None))
+                        except OSError:
+                            raise InvalidEnvironmentError(
+                                f"{child.name!r}: cannot inspect {name}. "
+                                "Inspect or repair the affected installation; no "
+                                "environment fingerprint can be recorded."
+                            ) from None
                 distributions.append(
                     (child.name, info.st_mtime_ns, info.st_ctime_ns,
                      info.st_size, tuple(files))
@@ -179,11 +285,25 @@ def _installed_distributions() -> list[dict[str, Any]]:
     with _DISTRIBUTION_LOCK:
         signature = _distribution_metadata_signature()
         if _DISTRIBUTION_CACHE is None or _DISTRIBUTION_CACHE[0] != signature:
-            records = sorted(
-                (_distribution_record(dist) for dist in metadata.distributions()),
-                key=_canonical_json,
-            )
-            _DISTRIBUTION_CACHE = (signature, records)
+            records = []
+            problems = []
+            for dist in metadata.distributions():
+                try:
+                    records.append(_distribution_record(dist))
+                except InvalidEnvironmentError as exc:
+                    problems.append(f"{_distribution_label(dist)}: {exc}")
+            if problems:
+                # Never cache or register a partial inventory.
+                raise InvalidEnvironmentError(
+                    "Cannot establish a complete software environment observation:\n"
+                    + "\n".join(sorted(set(problems)))
+                    + "\nInspect these installed metadata entries using the current "
+                    "interpreter and package manager; repair/reinstall the affected "
+                    "packages or recreate/select a valid Python environment. "
+                    "No software environment fingerprint can be recorded until "
+                    "the installed metadata is valid."
+                )
+            _DISTRIBUTION_CACHE = (signature, sorted(records, key=_canonical_json))
         return [record.copy() for record in _DISTRIBUTION_CACHE[1]]
 
 
@@ -200,6 +320,11 @@ def observe_environment() -> dict[str, Any]:
             teal_version = metadata.version("text-analysis-lab")
         except metadata.PackageNotFoundError:
             teal_version = "0+unknown"
+        if not isinstance(teal_version, str) or not teal_version.strip():
+            raise InvalidEnvironmentError(
+                "Installed text-analysis-lab metadata has no Version; "
+                "repair the installation before recording software provenance."
+            )
         return {
             "schema_version": OBSERVATION_SCHEMA_VERSION,
             "kind": "observed_unlocked",
@@ -214,10 +339,13 @@ def observe_environment() -> dict[str, Any]:
         }
     except EnvironmentRegistryError:
         raise
-    except (OSError, ValueError, TypeError) as exc:
-        raise EnvironmentRegistryError(
-            "Unable to observe the opening Python environment."
-        ) from exc
+    except (OSError, ValueError, TypeError):
+        raise InvalidEnvironmentError(
+            "Unable to observe the Python environment: installed metadata could not "
+            "be read or parsed. Inspect the active interpreter and package installation; "
+            "repair the metadata or select a valid environment. No software "
+            "environment fingerprint can be recorded."
+        ) from None
 
 
 def _normalize_lock_manifest(value: Any, *, field: str | None = None) -> Any:
@@ -553,26 +681,69 @@ class EnvironmentRegistry:
     Switching the default never switches the running Python interpreter.
     """
 
-    def __init__(self, catalog: ProjectCatalog) -> None:
+    def __init__(
+        self, catalog: ProjectCatalog, *, require_valid_environment: bool = True,
+    ) -> None:
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
         self._catalog = catalog
-        observed = normalize_environment(observe_environment())
+        self._observed_id: str | None = None
+        self._opening_id: str | None = None
+        self._default_id: str | None = None
+        self._explicit_default = False
+        self._invalid_observation: InvalidEnvironmentError | None = None
+        self._interpreter_bindings: dict[str, Path] = {}
+        self.refresh_local()
+        self.check_local_validity(require_valid_environment=require_valid_environment)
+
+    def refresh_local(self) -> None:
+        """Re-observe local metadata; never register an incomplete inventory."""
+        try:
+            observed = normalize_environment(observe_environment())
+        except InvalidEnvironmentError as exc:
+            self._invalid_observation = exc
+            self._observed_id = self._opening_id = None
+            if not self._explicit_default:
+                self._default_id = None
+            self._sync_local_context()
+            return
+        self._invalid_observation = None
         fingerprint = fingerprint_observation(observed)
-        self._observed_id = catalog.register_environment(
+        if self._observed_id == "env_" + fingerprint:
+            return
+        self._observed_id = self._catalog.register_environment(
             fingerprint=fingerprint,
             schema_version=OBSERVATION_SCHEMA_VERSION,
             observation_json=_canonical_json(observed),
         )
         self._opening_id = self._observed_id
         matching = [
-            candidate for candidate in catalog.portable_realizations_for(self._observed_id)
+            candidate for candidate in self._catalog.portable_realizations_for(self._observed_id)
             if self._matches_portable(candidate, observed)
         ]
         # Do not select one of several ambiguous matched portable specifications.
         if len(matching) == 1:
             self._opening_id = matching[0]
-        self._default_id = self._opening_id
-        # Machine-local, per-Project references; never written to SQLite.
-        self._interpreter_bindings: dict[str, Path] = {}
+        if not self._explicit_default:
+            self._default_id = self._opening_id
+        self._sync_local_context()
+
+    def _sync_local_context(self) -> None:
+        platform_id = getattr(self._catalog, "_execution_platform_id", None)
+        if platform_id is not None:
+            self._catalog.set_execution_context(self._opening_id, platform_id)
+
+    def check_local_validity(self, *, require_valid_environment: bool = True) -> str | None:
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
+        if require_valid_environment and self._invalid_observation is not None:
+            raise InvalidEnvironmentError(
+                f"{self._invalid_observation}\n"
+                "To proceed explicitly without software environment provenance, "
+                "pass require_valid_environment=False to this invocation. "
+                "Opening and operation permissions are independent."
+            ) from None
+        return self._opening_id
 
     def plan(
         self, *, python: str | None = None, teal: str | None = None,
@@ -692,7 +863,7 @@ class EnvironmentRegistry:
         return create_from_specification(self, self.resolve(environment_id))
 
     @property
-    def opening_id(self) -> str:
+    def opening_id(self) -> str | None:
         """Registered identity of the interpreter running this Project instance."""
         return self._opening_id
 
@@ -707,6 +878,8 @@ class EnvironmentRegistry:
         Passing an observed_id makes this usable by a parent validating the
         independently probed *child*, not just its own opening interpreter.
         """
+        if first is None or second is None or observed_id is None:
+            return False
         first, second = self.resolve(first), self.resolve(second)
         observed_id = self.resolve(observed_id)
         if first == second:
@@ -721,8 +894,10 @@ class EnvironmentRegistry:
             return False
         return self._matches_portable(portable_id, observed)
 
-    def equivalent_executor_identities(self, expected: str, actual: str) -> bool:
+    def equivalent_executor_identities(self, expected: str | None, actual: str | None) -> bool:
         """Check a same-installation observed/portable pair from the R0 registry."""
+        if expected is None or actual is None:
+            return False
         expected, actual = self.resolve(expected), self.resolve(actual)
         if expected == actual:
             return True
@@ -733,7 +908,7 @@ class EnvironmentRegistry:
                 )
         return False
 
-    def is_current_interpreter(self, environment_id: str) -> bool:
+    def is_current_interpreter(self, environment_id: str | None) -> bool:
         """Whether a selector is the verified running interpreter.
 
         The current portable logical ID and its original observed inventory
@@ -741,7 +916,11 @@ class EnvironmentRegistry:
         silently become the current choice. Re-observe before accepting that
         alias so installed-package drift cannot exploit a historical mapping.
         """
-        environment_id = self.resolve(environment_id)
+        if environment_id is None:
+            return False
+        environment_id = self.get(environment_id)["environment_id"]
+        if self._opening_id is None:
+            return False
         if environment_id == self._opening_id:
             return True
         if (environment_id != self._observed_id
@@ -754,26 +933,27 @@ class EnvironmentRegistry:
             environment_id, self._opening_id, observed_id=self._observed_id,
         )
 
-    def require_local_execution(self, environment_id: str | None = None) -> str:
+    def require_local_execution(
+        self, environment_id: str | None = None, *, require_valid_environment: bool = True,
+    ) -> str | None:
         """Resolve the selector; fail before scientific work when it is not local.
 
         Setting a default or supplying an override never starts another
         interpreter. That execution route is not yet implemented.
         """
-        selected = (
-            self._default_id if environment_id is None
-            else self.get(environment_id)["environment_id"]
-        )
-        if not self.is_current_interpreter(selected):
+        self.refresh_local()
+        selected = self.resolve(environment_id)
+        if selected is not None and not self.is_current_interpreter(selected):
             raise EnvironmentRegistryError(
                 f"Selected environment {selected!r} is registered but is not "
                 "the current Python interpreter. Cross-interpreter execution "
                 "is not yet available; reopen the project under that environment "
                 "or select the current interpreter."
             )
+        self.check_local_validity(require_valid_environment=require_valid_environment)
         return selected
 
-    def resolve(self, environment_id: str | None = None) -> str:
+    def resolve(self, environment_id: str | None = None) -> str | None:
         """Resolve an explicit registered ID or this instance's active default."""
         if environment_id is None:
             return self._default_id
@@ -787,7 +967,7 @@ class EnvironmentRegistry:
         Binding is not proof of readiness: each remote execution probes the
         executable's actual observation before any scientific work.
         """
-        environment_id = self.resolve(environment_id)
+        environment_id = self.get(environment_id)["environment_id"]
         path = Path(executable).expanduser().absolute()
         if not path.is_file() or not os.access(path, os.X_OK):
             raise EnvironmentRegistryError(
@@ -797,7 +977,7 @@ class EnvironmentRegistry:
 
     def bound_interpreter(self, environment_id: str) -> Path:
         """Return this session's executable, or reject an unbound/missing one."""
-        environment_id = self.resolve(environment_id)
+        environment_id = self.get(environment_id)["environment_id"]
         path = self._interpreter_bindings.get(environment_id)
         if path is None:
             # A Project records software identities, never machine-local paths.
@@ -894,9 +1074,9 @@ class EnvironmentRegistry:
         R2 must provide that stronger verification before claiming exact rebuild.
         The physical platform is separately observed, not a required lock match.
         """
-        environment_id = self.resolve(environment_id)
+        environment_id = self.get(environment_id)["environment_id"]
         observed = normalize_environment(observe_environment())
-        if fingerprint_observation(observed) != self._catalog.get_environment(
+        if self._observed_id is None or fingerprint_observation(observed) != self._catalog.get_environment(
             self._observed_id
         )["fingerprint"]:
             raise EnvironmentRegistryError(
@@ -975,12 +1155,13 @@ class EnvironmentRegistry:
         return self._public_row(row)
 
     @property
-    def default(self) -> dict[str, Any]:
+    def default(self) -> dict[str, Any] | None:
         """The active default for this Project instance, not a durable setting."""
-        return self.get(self._default_id)
+        return self.get(self._default_id) if self._default_id is not None else None
 
     def set_default(self, environment_id: str) -> dict[str, Any]:
         """Select any registered historical entry; no execution is implied."""
         environment = self.get(environment_id)
         self._default_id = environment["environment_id"]
+        self._explicit_default = True
         return environment

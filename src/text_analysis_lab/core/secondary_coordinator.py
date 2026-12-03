@@ -156,9 +156,16 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
     else:
         raise SecondaryCoordinatorError("Unsupported secondary environment kind.")
 
-    current = project.environments.get(project.environments.opening_id)["observation"]
+    # The parent can be degenerate for reasons unrelated to TeAL. Keep the
+    # existing same-version/pilot protocol gate without requiring a parent row.
+    current_id = project.environments.opening_id
+    current_version = (
+        project.environments.get(current_id)["observation"]["teal"]["version"]
+        if current_id is not None
+        else metadata.version("text-analysis-lab")
+    )
     if (payload["teal_version"] != actual["teal"]["version"]
-            or payload["teal_version"] != current["teal"]["version"]
+            or payload["teal_version"] != current_version
             or payload["teal_version"] != target["teal"]["version"]):
         raise SecondaryCoordinatorError(
             "Incompatible TeAL distribution version in secondary interpreter."
@@ -369,10 +376,67 @@ def _refresh_parent(project: Project) -> None:
     project.catalog.close()
 
 
+def _legacy_resume_provenance(
+    project: Project, operation: Mapping[str, Any], selected: str,
+) -> bool:
+    """Recognize historical attribution, never equate NULL with a verified ID."""
+    if (
+        operation["environment_id"] is not None
+        or operation["platform_id"] is not None
+        or operation["coordinator_request_id"] is not None
+    ):
+        return False
+    # A historical operation can have no attempts, or verified attempts from
+    # an earlier recovery. Unknown modern attempts never qualify.
+    return all(
+        project.environments.equivalent_executor_identities(
+            attempt["environment_id"], selected,
+        )
+        for attempt in project.catalog.list_execution_attempts(operation["operation_id"])
+    )
+
+
+def _verify_completed_attempt(
+    project: Project, operation: Mapping[str, Any], selected: str,
+    request_id: str, environment_id: str, platform_id: str,
+    *, legacy_resume: bool = False,
+) -> None:
+    opid = operation["operation_id"]
+    attempts = project.catalog.list_execution_attempts(opid)
+    if not attempts or attempts[-1]["outcome"] != "complete":
+        raise SecondaryCoordinatorError("Missing completed child execution attempt.")
+    attempt = attempts[-1]
+    correlated = project.catalog.operation_for_attempt_request(request_id)
+    if (
+        attempt["operation_id"] != opid
+        or attempt["coordinator_request_id"] != request_id
+        or correlated is None or correlated["operation_id"] != opid
+    ):
+        raise SecondaryCoordinatorError("Child execution attempt request correlation mismatch.")
+    if (
+        attempt["environment_id"] != environment_id
+        or attempt["platform_id"] != platform_id
+        or not project.environments.equivalent_executor_identities(selected, environment_id)
+        or not isinstance(platform_id, str)
+        or project.platforms.get(platform_id) is None
+    ):
+        raise SecondaryCoordinatorError("Child execution attempt provenance mismatch.")
+    if legacy_resume:
+        if not _legacy_resume_provenance(project, operation, selected):
+            raise SecondaryCoordinatorError("Historical operation provenance changed during resume.")
+    elif not project.environments.equivalent_executor_identities(
+        selected, operation["environment_id"],
+    ):
+        raise SecondaryCoordinatorError(
+            "Executed operation has incorrect environment provenance."
+        )
+
+
 def _return_artifacts(
     project: Project, selected: str, response: dict[str, Any],
     request_id: str, *, expected_operation_id: str | None = None,
     requested_alias: str | None = None, overwrite: bool = False,
+    legacy_resume: bool = False,
 ) -> Mapping[str, Any]:
     _keys(response, {
         "protocol_version", "kind", "request_id", "status", "operation_id",
@@ -402,23 +466,11 @@ def _return_artifacts(
     if operation["status"] != "complete":
         raise SecondaryCoordinatorError("Secondary result references an incomplete operation.")
     if result_kind == "executed":
-        # The executor's actual platform, including a different resume host,
-        # comes from the child attempt. Never substitute the parent platform.
-        attempts = project.catalog.list_execution_attempts(opid)
-        if not attempts or attempts[-1]["outcome"] != "complete":
-            raise SecondaryCoordinatorError("Missing completed child execution attempt.")
-        if (attempts[-1]["environment_id"] != response["environment_id"]
-                or attempts[-1]["platform_id"] != response["platform_id"]
-                or project.platforms.get(response["platform_id"]) is None):
-            raise SecondaryCoordinatorError("Child execution attempt provenance mismatch.")
-        # Only the selected child may create an operation for this request.
-        # A resume executes an existing B operation, not a new one.
-        if not project.environments.equivalent_executor_identities(
-            selected, operation["environment_id"],
-        ):
-            raise SecondaryCoordinatorError(
-                "Executed operation has incorrect environment provenance."
-            )
+        _verify_completed_attempt(
+            project, operation, selected, request_id,
+            response["environment_id"], response["platform_id"],
+            legacy_resume=legacy_resume and expected_operation_id is not None,
+        )
         if expected_operation_id is None and operation["coordinator_request_id"] != request_id:
             raise SecondaryCoordinatorError("Secondary operation request correlation mismatch.")
     else:
@@ -462,7 +514,7 @@ def _return_artifacts(
 
 def _delegate(
     project: Project, selected: str, message: dict[str, Any],
-    *, expected_operation_id: str | None = None,
+    *, expected_operation_id: str | None = None, legacy_resume: bool = False,
 ) -> Mapping[str, Any]:
     _validate_request(message)
     executable = _verified_executable(project, selected)
@@ -515,6 +567,7 @@ def _delegate(
     return _return_artifacts(
         project, selected, response, request_id,
         expected_operation_id=expected_operation_id,
+        legacy_resume=legacy_resume,
         requested_alias=None if settings is None else settings["alias"],
         overwrite=False if settings is None else settings["overwrite"],
     )
@@ -583,7 +636,15 @@ def delegate_resume(
         "scientific_state": None, "source_ids": None,
         "settings": None, "operation_id": operation_id,
     }
-    return _delegate(project, selected, message, expected_operation_id=operation_id)
+    legacy_resume = _legacy_resume_provenance(project, row, selected)
+    if row["environment_id"] is None and not legacy_resume:
+        raise SecondaryCoordinatorError(
+            "Cannot resume a checkpoint with unknown execution environment identity."
+        )
+    return _delegate(
+        project, selected, message, expected_operation_id=operation_id,
+        legacy_resume=legacy_resume,
+    )
 
 
 def _child_run(message: dict[str, Any]) -> dict[str, Any]:
@@ -607,6 +668,7 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
             raise EnvironmentRegistryError(
                 "Child's verified opening environment does not match requested environment."
             )
+        legacy_resume = False
         if message["kind"] == "resume":
             opid = message["operation_id"]
             op = project.catalog.get_operation(opid)
@@ -622,6 +684,11 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
             }):
                 raise SecondaryCoordinatorError(
                     "Only TextLength operations under the selected software environment can resume."
+                )
+            legacy_resume = _legacy_resume_provenance(project, op, selected)
+            if op["environment_id"] is None and not legacy_resume:
+                raise SecondaryCoordinatorError(
+                    "Cannot resume a checkpoint with unknown execution environment identity."
                 )
             outputs = project.resume_operation(
                 opid, _coordinator_request_id=message["request_id"],
@@ -660,15 +727,21 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
                     "Child returned an operation without matching request correlation."
                 )
             result_kind = "reused"
-        if operation["status"] != "complete" or (
-            result_kind == "executed"
-            and not project.environments.equivalent_executor_identities(
-                operation["environment_id"], project.environments.opening_id,
+        if operation["status"] != "complete":
+            raise SecondaryCoordinatorError("Child operation did not complete.")
+        output_ids = {k: v.artifact_id for k, v in outputs.items()}
+        if result_kind == "executed":
+            _verify_completed_attempt(
+                project, operation, selected, message["request_id"],
+                project.environments.opening_id, project.platforms.opening_id,
+                legacy_resume=legacy_resume,
             )
-        ):
-            raise SecondaryCoordinatorError(
-                "Child operation did not complete with its executor provenance."
-            )
+            recorded = {
+                row["output_label"]: row["artifact_id"]
+                for row in project.catalog.operation_outputs(opid)
+            }
+            if not output_ids or output_ids != recorded:
+                raise SecondaryCoordinatorError("Child output artifact IDs disagree with catalog.")
         return {
             "protocol_version": PROTOCOL_VERSION, "kind": "result",
             "request_id": message["request_id"], "status": "complete",
@@ -678,7 +751,7 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
                 else operation["platform_id"]
             ),
             "result_kind": result_kind,
-            "output_artifact_ids": {k: v.artifact_id for k, v in outputs.items()},
+            "output_artifact_ids": output_ids,
         }
 
 

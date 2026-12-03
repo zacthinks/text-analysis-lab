@@ -104,6 +104,7 @@ def join(
         operator_id=operator_id,
         status="incomplete",
         environment_id=project.environments.opening_id,
+        platform_id=project.platforms.opening_id,
     )
     source_labels = [
         "basis",

@@ -72,6 +72,7 @@ def subset(
     memo: str | None = None,
     alias: str | None = None,
     overwrite: bool = False,
+    require_valid_environment: bool = True,
 ) -> Mapping[str, BaseArtifact]:
     """Create a keys-only subset artifact using a boolean-mask function.
 
@@ -92,6 +93,7 @@ def subset(
         memo=memo,
         alias=alias,
         overwrite=overwrite,
+        require_valid_environment=require_valid_environment,
         key_columns=key_columns,
         data_columns=data_columns,
         metadata_columns=metadata_columns,

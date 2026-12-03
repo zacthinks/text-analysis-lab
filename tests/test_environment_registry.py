@@ -227,15 +227,25 @@ def test_direct_urls_are_sanitized_without_reading_local_sources(tmp_path):
     }
     (source / "module.py").write_text("x = 2\n", encoding="utf-8")
     assert env_module._distribution_record(local) == first
-    remote = env_module._distribution_record(FakeDistribution(json.dumps({
+    archive = env_module._distribution_record(FakeDistribution(json.dumps({
         "url": "https://user:secret@example.test/archive.whl?token=private",
         "archive_info": {"hashes": {"sha256": "b" * 64}},
+    })))
+    vcs = env_module._distribution_record(FakeDistribution(json.dumps({
+        "url": "https://user:secret@example.test/repo?token=private",
         "vcs_info": {"vcs": "git", "commit_id": "a" * 40},
     })))
-    assert "secret" not in json.dumps(remote)
-    assert "token" not in json.dumps(remote)
-    assert remote["archive_sha256"] == "b" * 64
-    assert remote["vcs_commit"] == "a" * 40
+    for remote in (archive, vcs):
+        assert "secret" not in json.dumps(remote)
+        assert "token" not in json.dumps(remote)
+    assert archive == {
+        "name": "local-test", "version": "1.0", "direct_install": True,
+        "archive_sha256": "b" * 64,
+    }
+    assert vcs == {
+        "name": "local-test", "version": "1.0", "direct_install": True,
+        "vcs": "git", "vcs_commit": "a" * 40,
+    }
 
 
 def test_observe_installed_inventory_and_ignore_model_and_json_files(
