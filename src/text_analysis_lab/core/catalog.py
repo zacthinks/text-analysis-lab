@@ -1088,7 +1088,7 @@ class ProjectCatalog:
             "SELECT * FROM project_platforms ORDER BY registered_at, rowid",
         ).fetchall())
 
-    def set_execution_context(self, environment_id: str, platform_id: str) -> None:
+    def set_execution_context(self, environment_id: str | None, platform_id: str) -> None:
         """A Project instance's actual local executor, used by operation registration."""
         self._execution_environment_id = environment_id
         self._execution_platform_id = platform_id
@@ -1146,7 +1146,7 @@ class ProjectCatalog:
             )
 
     def begin_execution_attempt(
-        self, operation_id: str, *, environment_id: str, platform_id: str,
+        self, operation_id: str, *, environment_id: str | None, platform_id: str,
         coordinator_request_id: str | None = None, recover: bool = False,
     ) -> int:
         """Start execution under the *caller-held* exclusive operation lock.
