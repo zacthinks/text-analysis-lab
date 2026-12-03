@@ -456,3 +456,81 @@ def export_cached_lock(
             "No retained external lock could be re-verified. Inspect the cache or export explicit requirements."
         ) from first_failure
     return None
+
+
+def export_recorded_lock(registry: Any, row: dict[str, Any], destination: str | Path) -> Path | None:
+    """Export retained recipe evidence for a historical observed inventory.
+
+    Source hashes recorded at successful installation identify the recipe,
+    not the interpreter. The original installation need not be available.
+    Legacy structured uv recipes can be reserialized losslessly, but must
+    not be described as the original lockfile bytes.
+    """
+    from text_analysis_lab.core import portable_locks
+    from text_analysis_lab.core.environments import EnvironmentRegistryError, normalize_environment
+
+    observed = normalize_observed(row["observation"])
+    sources = row["sources"]
+    external_hashes = {
+        source["specification_sha256"] for source in sources
+        if source["specification_kind"] == "external_uv_lock"
+    }
+    portable_hashes = {
+        source["specification_sha256"] for source in sources
+        if source["specification_kind"] == portable_locks.LOCK_KIND
+    }
+    root = managed._cache_root()
+    targets = sorted(root.iterdir()) if root.is_dir() else []
+    failures = []
+    for target in targets:
+        if target.is_symlink() or not target.is_dir() or not re.fullmatch(r"[a-f0-9]{64}", target.name):
+            continue
+        source_root = target / "source"
+        lock_path = source_root / "uv.lock"
+        if external_hashes and not source_root.is_symlink() and lock_path.is_file():
+            try:
+                raw = _bytes(lock_path)
+                if hashlib.sha256(raw).hexdigest() not in external_hashes:
+                    continue
+                lock = interchange.validate_lock_sources(raw)
+                _standalone_lock_project(lock)
+                if not SpecifierSet(lock["requires-python"]).contains(observed["python"]["version"]):
+                    raise managed.ManagedEnvironmentError("Retained lock Python conflicts with historical observation.")
+                interchange.verify_lock_inventory(observed, raw)
+            except (OSError, ValueError, KeyError, TypeError, managed.ManagedEnvironmentError) as exc:
+                failures.append(exc)
+                continue
+            return interchange.export_retained_lock(
+                observed, raw, destination, relationship="retained_historical_lock",
+            )
+    # The old portable cache keeps canonical structured data, not original bytes.
+    # Read only; never require D's parent/child compatibility changes or install.
+    for digest in sorted(portable_hashes):
+        try:
+            target = portable_locks._cache_target("env_" + digest)
+            recipe_path = target / "recipe.json"
+            if not target.is_symlink() and recipe_path.is_file():
+                spec = normalize_environment(json.loads(_bytes(recipe_path)))
+            else:
+                try:
+                    spec = registry.get("env_" + digest)["observation"]
+                except EnvironmentRegistryError:
+                    continue
+            if spec["kind"] != "portable_locked" or fingerprint_observation(spec) != digest:
+                raise managed.ManagedEnvironmentError("Retained structured lock digest differs.")
+            if spec["python"] != observed["python"]:
+                raise managed.ManagedEnvironmentError("Retained structured lock Python differs.")
+            raw = portable_locks._lock_toml(spec["lock"]["manifest"]["uv_lock"]).encode("utf-8")
+            interchange.verify_lock_inventory(observed, raw)
+            _standalone_lock_project(interchange.validate_lock_sources(raw))
+        except (OSError, ValueError, TypeError, KeyError, EnvironmentRegistryError, managed.ManagedEnvironmentError) as exc:
+            failures.append(exc)
+            continue
+        return interchange.export_retained_lock(
+            observed, raw, destination, relationship="retained_normalized_lock",
+        )
+    if failures:
+        raise managed.ManagedEnvironmentError(
+            "Retained historical recipe evidence could not be verified; inspect the source cache."
+        ) from failures[0]
+    return None
