@@ -662,9 +662,9 @@ def _resume_translate_owned(
     project.environments.check_local_validity()
     operation = project.catalog.get_operation(operation_id)
     recorded = operation.get("environment_id")
-    if recorded is None and (
-        operation.get("platform_id") is not None
-        or project.catalog.list_execution_attempts(operation_id)
+    attempts = project.catalog.list_execution_attempts(operation_id)
+    if any(attempt["environment_id"] is None for attempt in attempts) or (
+        recorded is None and operation.get("platform_id") is not None and not attempts
     ):
         raise OperatorError(
             "Cannot resume a checkpoint with unknown execution environment identity."
@@ -685,6 +685,15 @@ def _resume_translate_owned(
             "not the current Python interpreter. Cross-interpreter resume is "
             "not yet supported; reopen the project under the selected "
             "environment or select the opening interpreter."
+        )
+    if attempts and any(
+        not project.environments.equivalent_executor_identities(
+            attempt["environment_id"], effective,
+        )
+        for attempt in attempts
+    ):
+        raise OperatorError(
+            "Checkpoint execution attempts do not match the verified selected environment."
         )
     metadata = _load_operation_metadata(project, operation_id)
     translator = _load_translator_for_resume(project, operation_id, metadata)
