@@ -433,13 +433,22 @@ def translate(
 ) -> Mapping[str, BaseArtifact]:
     """Run a new TeAL translation operation and return output artifacts by label."""
     # A project-bound preparation hook may reconstruct scientific state.
-    # Never invoke it in an invalid environment without explicit permission.
-    if alias is None or overwrite or type(translator).prepare_for_translation is not BaseTranslator.prepare_for_translation:
+    # For a strict degenerate session, inspect only the declared output
+    # contract when alias reuse is possible. Never prepare/fit in that case.
+    project.environments.refresh_local()
+    reuse_only = (
+        require_valid_environment is True
+        and project.environments.opening_id is None
+        and alias is not None
+        and not overwrite
+    )
+    if not reuse_only:
         project.environments.check_local_validity(
             require_valid_environment=require_valid_environment,
         )
     source_bindings = _resolve_sources(project, sources)
-    translator.prepare_for_translation(project=project, sources=source_bindings)
+    if not reuse_only:
+        translator.prepare_for_translation(project=project, sources=source_bindings)
     mode = _select_mode(translator)
     operation_params = translator.validate_operation_params(
         params,
@@ -649,7 +658,17 @@ def _resume_translate_owned(
     # operations with no provenance use the instance's active default for
     # execution selection, without assigning a historical environment ID.
     # Reject unsupported routing before restoring scientific state/checkpoints.
-    recorded = project.catalog.get_operation(operation_id).get("environment_id")
+    project.environments.refresh_local()
+    project.environments.check_local_validity()
+    operation = project.catalog.get_operation(operation_id)
+    recorded = operation.get("environment_id")
+    if recorded is None and (
+        operation.get("platform_id") is not None
+        or project.catalog.list_execution_attempts(operation_id)
+    ):
+        raise OperatorError(
+            "Cannot resume a checkpoint with unknown execution environment identity."
+        )
     effective = (
         recorded
         if recorded is not None
