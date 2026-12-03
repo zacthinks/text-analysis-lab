@@ -114,6 +114,7 @@ def probability_sample(
     memo: str | None = None,
     alias: Mapping[str, str] | None = None,
     overwrite: bool = False,
+    require_valid_environment: bool = True,
 ) -> Mapping[str, BaseArtifact]:
     """Sample fixed-size SRS/stratified SRS, or independent Bernoulli units.
 
@@ -144,6 +145,7 @@ def probability_sample(
     return project.translate(
         operator, sources, workers=workers, memo=memo, alias=alias,
         overwrite=overwrite,
+        require_valid_environment=require_valid_environment,
     )
 
 
