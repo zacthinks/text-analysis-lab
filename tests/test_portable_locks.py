@@ -384,7 +384,7 @@ def discovery_caches(tmp_path, monkeypatch):
         raw = ("# " + label + "\n").encode()
         source = tmp_path / (label + ".txt")
         source.write_bytes(raw)
-        request, _, _ = external._request(source, python="3.11.15")
+        request, _, _, _ = external._request(source, python="3.11.15")
         target = root / locks.managed._request_key(request)
         exe = executable(target)
         (target / "source").mkdir()
