@@ -908,12 +908,21 @@ class EnvironmentRegistry:
                 break
             if path is None and failures:
                 details = "; ".join(f"{kind}: {exc}" for kind, exc in failures)
+                # Preserve the original verification cause when only one
+                # cache class failed, as callers could inspect it before
+                # cross-class discovery was introduced.
+                first_error = failures[0][1]
+                cause = (
+                    first_error.__cause__
+                    if len(failures) == 1 and first_error.__cause__ is not None
+                    else first_error
+                )
                 raise ManagedEnvironmentError(
                     f"Cached interpreters for {environment_id!r} failed re-verification "
                     f"({details}). No verified installation was found. "
                     "Inspect the matching caches or explicitly bind a verified interpreter; "
                     "no installation was changed."
-                ) from failures[0][1]
+                ) from cause
         if path is None:
             raise EnvironmentRegistryError(
                 f"Environment {environment_id!r} has no bound Python interpreter. "
