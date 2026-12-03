@@ -428,9 +428,16 @@ def translate(
     overwrite: bool = False,
     freeze_device: bool = False,
     coordinator_request_id: str | None = None,
+    require_valid_environment: bool = True,
     **params: Any,
 ) -> Mapping[str, BaseArtifact]:
     """Run a new TeAL translation operation and return output artifacts by label."""
+    # A project-bound preparation hook may reconstruct scientific state.
+    # Never invoke it in an invalid environment without explicit permission.
+    if alias is None or overwrite or type(translator).prepare_for_translation is not BaseTranslator.prepare_for_translation:
+        project.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
     source_bindings = _resolve_sources(project, sources)
     translator.prepare_for_translation(project=project, sources=source_bindings)
     mode = _select_mode(translator)
@@ -478,6 +485,9 @@ def translate(
     )
     if alias_plan is not None and alias_plan.reuse:
         return reused_outputs(project, alias_plan)
+    project.environments.check_local_validity(
+        require_valid_environment=require_valid_environment,
+    )
     _warn_batch_size_adjustments(translation_request, input_request)
     route, effective_workers = _select_route(
         translator,
@@ -643,7 +653,7 @@ def _resume_translate_owned(
     effective = (
         recorded
         if recorded is not None
-        else project.environments.default["environment_id"]
+        else project.environments.resolve()
     )
     if not project.environments.is_current_interpreter(effective):
         origin = (
