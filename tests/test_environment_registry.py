@@ -474,3 +474,18 @@ def test_strict_observation_registration_and_executor_verification(tmp_path, sim
         absent["teal"]["version"] = "0+unknown"
         assert project.environments.register_observed(absent) not in {original, changed_id}
         assert len(project.environments.list()) == 3
+
+
+def test_same_version_metadata_records_keep_legacy_inventory_hash(tmp_path, simulated):
+    actual = simulated["value"]
+    original = env_module.fingerprint_observation(actual)
+    actual["distributions"].append({
+        "name": "text-analysis-lab", "version": "0.12.2",
+        "direct_install": True, "editable": True, "local_install": True,
+    })
+    legacy_digest = env_module.fingerprint_observation(actual)
+    assert legacy_digest != original
+    assert env_module.normalize_observed(actual) == env_module.normalize_environment(actual)
+    with Project.create(tmp_path / "editable", "editable") as project:
+        assert project.environments.opening_id == "env_" + legacy_digest
+        assert len(project.environments.default["observation"]["distributions"]) == 4

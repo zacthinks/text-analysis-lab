@@ -1,7 +1,7 @@
 """Portable, resolver-backed uv project locks for TeAL's R2 managed interpreters.
 
-A portable ID identifies a canonical frozen dependency resolution. A managed
-installation remains a disposable, verified host-local realization of that ID.
+A recipe digest identifies a canonical frozen dependency resolution, never an
+executor. Only actual installed observations enter the environment registry.
 This module intentionally supports CPU-compatible base/lightweight profiles
 only; a lock does not establish universal CUDA/MPS/ROCm support.
 """
@@ -523,6 +523,7 @@ def create_from_specification(registry: Any, recipe: dict[str, Any] | str) -> di
                     raise managed.ManagedEnvironmentError(
                         "Frozen sync completed but installed packages violate the portable lock."
                     )
+                (target / "recipe.json").write_text(_canonical_json(spec), encoding="utf-8")
                 (target / "portable.json.pending").write_text(json.dumps({
                     "schema_version": PROFILE_SCHEMA, "environment_id": environment_id,
                     "observed_fingerprint": fingerprint_observation(observed),
@@ -534,9 +535,15 @@ def create_from_specification(registry: Any, recipe: dict[str, Any] | str) -> di
         # Keep the validated recipe next to the local installation, allowing
         # discovery by observed fingerprint after reopening any project.
         recipe_file = target / "recipe.json"
-        pending = target / "recipe.json.pending"
-        pending.write_text(_canonical_json(spec), encoding="utf-8")
-        pending.replace(recipe_file)
+        if recipe_file.is_symlink():
+            raise managed.ManagedEnvironmentError("Unsafe cached portable recipe.")
+        if recipe_file.is_file():
+            if recipe_file.stat().st_size > 8_000_000 or normalize_environment(json.loads(recipe_file.read_text(encoding="utf-8"))) != spec:
+                raise managed.ManagedEnvironmentError("Cached portable recipe differs from requested recipe.")
+        else:
+            pending = target / "recipe.json.pending"
+            pending.write_text(_canonical_json(spec), encoding="utf-8")
+            pending.replace(recipe_file)
         observed_id = registry.register_observed(observed)
         registry._catalog.register_environment_source(
             observed_id, LOCK_KIND, fingerprint_observation(spec), None,
@@ -570,7 +577,11 @@ def find_cached_portable_interpreter(registry: Any, environment_id: str) -> Path
                 raise managed.ManagedEnvironmentError("Portable cache request key differs.")
             with managed._request_lock(root / "locks" / (target.name + ".lock")):
                 recipe_file = target / "recipe.json"
+                if recipe_file.is_symlink():
+                    raise managed.ManagedEnvironmentError("Unsafe cached portable recipe.")
                 if recipe_file.is_file():
+                    if recipe_file.stat().st_size > 8_000_000:
+                        raise managed.ManagedEnvironmentError("Cached portable recipe is too large.")
                     spec = normalize_environment(json.loads(recipe_file.read_text(encoding="utf-8")))
                 else:
                     # Released installations retained the recipe in the project.

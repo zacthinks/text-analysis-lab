@@ -91,6 +91,7 @@ def _pilot_code_digest() -> str:
         "text_analysis_lab.core.secondary_coordinator",
         "text_analysis_lab.core.catalog",
         "text_analysis_lab.core.environments",
+        "text_analysis_lab.core.environment_metadata",
         "text_analysis_lab.core.project",
         "text_analysis_lab.core.translate",
         "text_analysis_lab.translators.text_length",

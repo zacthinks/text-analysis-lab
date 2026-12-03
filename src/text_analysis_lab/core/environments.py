@@ -167,7 +167,7 @@ def _installed_distributions() -> list[dict[str, Any]]:
                 try:
                     record = _distribution_record(dist)
                     previous = by_name.get(record["name"])
-                    if previous is not None and previous[0] != record:
+                    if previous is not None and previous[0]["version"] != record["version"]:
                         problems.append(f"{_distribution_label(dist)} conflicts with {previous[1]}: ambiguous installed metadata")
                     by_name[record["name"]] = (record, _distribution_label(dist))
                     records.append(record)
@@ -554,9 +554,9 @@ def fingerprint_observation(
 def normalize_observed(observation: dict[str, Any]) -> dict[str, Any]:
     """Validate actual installed metadata, not a recipe.
 
-    Keep the released schema-2 hash encoding. Repeated identical distribution
-    records retain their historical multiplicity; conflicting records for a
-    normalized name cannot establish an unambiguous installed inventory.
+    Keep the released schema-2 hash encoding. All distribution records retain their historical multiplicity and origin
+    metadata. Same-version editable egg-info/dist-info pairs are valid evidence;
+    conflicting installed versions for a normalized name are ambiguous.
     Historical decoding uses normalize_environment instead.
     """
     try:
@@ -570,7 +570,7 @@ def normalize_observed(observation: dict[str, Any]) -> dict[str, Any]:
             name = _portable_name(record["name"], label="distribution name")
             _portable_version(record["version"])
             previous = by_name.get(name)
-            if previous is not None and previous != record:
+            if previous is not None and previous["version"] != record["version"]:
                 raise EnvironmentRegistryError(
                     f"Conflicting installed metadata for {name!r}; repair the installation."
                 )
