@@ -35,7 +35,9 @@ from text_analysis_lab.core.errors import (
     OperatorNotFoundError,
     PipelineError,
 )
-from text_analysis_lab.core.environments import EnvironmentRegistry
+from text_analysis_lab.core.environments import (
+    EnvironmentRegistry, InvalidEnvironmentError, observe_environment,
+)
 from text_analysis_lab.core.platforms import PlatformRegistry
 from text_analysis_lab.core.feature_subset import (
     FeatureSubsetFunction,
@@ -135,6 +137,7 @@ class Project:
         name: str,
         *,
         delete_existing: bool = False,
+        require_valid_environment: bool = True,
     ) -> Project:
         """Create or reopen a named project directory.
 
@@ -142,24 +145,49 @@ class Project:
         ``path/.teal`` before creating the project. Files outside ``.teal`` in
         the containing directory are preserved.
         """
+        # Validate before deleting or initializing any project state.
+        cls._validate_opening_environment(require_valid_environment)
         return cls(
             ProjectStorage.initialize(
                 path,
                 name=name,
                 delete_existing=delete_existing,
-            )
+            ),
+            require_valid_environment=require_valid_environment,
         )
 
     @classmethod
-    def open(cls, path: str | Path) -> Project:
-        """Open an existing TeAL project directory."""
-        return cls(ProjectStorage.open(path))
+    def open(
+        cls, path: str | Path, *, require_valid_environment: bool = True,
+    ) -> Project:
+        """Open an existing project; opting out does not authorize operations."""
+        storage = ProjectStorage.open(path)
+        cls._validate_opening_environment(require_valid_environment)
+        return cls(storage, require_valid_environment=require_valid_environment)
 
-    def __init__(self, storage: ProjectStorage) -> None:
+    @staticmethod
+    def _validate_opening_environment(require_valid_environment: bool) -> None:
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
+        if require_valid_environment:
+            try:
+                observe_environment()
+            except InvalidEnvironmentError as exc:
+                raise InvalidEnvironmentError(
+                    f"{exc}\nPass require_valid_environment=False to open or create "
+                    "without software environment provenance. Operations require "
+                    "separate explicit permission."
+                ) from None
+
+    def __init__(
+        self, storage: ProjectStorage, *, require_valid_environment: bool = True,
+    ) -> None:
         self.storage = storage
         self.catalog = ProjectCatalog(self.storage.catalog_dir)
         try:
-            self.environments = EnvironmentRegistry(self.catalog)
+            self.environments = EnvironmentRegistry(
+                self.catalog, require_valid_environment=require_valid_environment,
+            )
             self.platforms = PlatformRegistry(self.catalog)
             self.catalog.set_execution_context(
                 self.environments.opening_id, self.platforms.opening_id,
@@ -770,11 +798,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Import explicitly selected CSV text/metadata fields via DuckDB."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _read_csv(
             self,
             path,
@@ -804,6 +837,7 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Import a deterministic folder of CSV files via DuckDB.
 
@@ -813,6 +847,10 @@ class Project:
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _read_csv_folder(
             self,
             root,
@@ -844,6 +882,7 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Import selected fields from one XLSX workbook.
 
@@ -854,6 +893,10 @@ class Project:
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         kwargs: dict[str, Any] = {
             "text_fields": text_fields,
             "metadata_fields": metadata_fields,
@@ -887,6 +930,7 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Import selected sheets from a deterministic folder of XLSX workbooks.
 
@@ -897,6 +941,10 @@ class Project:
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         kwargs: dict[str, Any] = {
             "text_fields": text_fields,
             "metadata_fields": metadata_fields,
@@ -928,11 +976,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Import explicitly selected JSONL text/metadata fields via DuckDB."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _read_jsonl(
             self,
             path,
@@ -960,11 +1013,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Import explicitly selected Parquet text/metadata fields via DuckDB."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _read_parquet(
             self,
             path,
@@ -990,11 +1048,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Inventory matching file paths without reading file contents."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _folder_inventory(
             self,
             root,
@@ -1024,6 +1087,7 @@ class Project:
         overwrite: bool = False,
         freeze_device: bool = False,
         environment: str | None = None,
+        require_valid_environment: bool = True,
         _coordinator_request_id: str | None = None,
         **params: Any,
     ) -> Mapping[str, BaseArtifact]:
@@ -1036,8 +1100,11 @@ class Project:
         """
         # R1: unsupported cross-interpreter requests are checked and delegated
         # before any local scientific work, ID allocation, or alias changes.
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
+        self.environments.refresh_local()
         selected = self.environments.resolve(environment)
-        if not self.environments.is_current_interpreter(selected):
+        if selected is not None and not self.environments.is_current_interpreter(selected):
             if _coordinator_request_id is not None:
                 raise OperatorError("Nested secondary coordination is unsupported.")
             from text_analysis_lab.core.secondary_coordinator import delegate_translate
@@ -1049,6 +1116,9 @@ class Project:
                 alias=alias, overwrite=overwrite, freeze_device=freeze_device,
                 params=params,
             )
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         from text_analysis_lab.translators.feature_matrix import FeatureMatrix
         if not isinstance(freeze_device, bool):
             raise TypeError("freeze_device must be a bool.")
@@ -1111,6 +1181,7 @@ class Project:
         *,
         outputs: Sequence[str] | None = None,
         device: str | None = None,
+        require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Run a transform-only Pipeline through ordinary TeAL translations."""
         from text_analysis_lab.core.pipeline import Pipeline
@@ -1119,30 +1190,44 @@ class Project:
             raise PipelineError(
                 f"run_pipeline(...) requires a Pipeline; got {type(pipeline).__name__}."
             )
-        if device is None:
-            return pipeline.run_artifacts(self, sources, outputs=outputs)
-        return pipeline.run_artifacts(self, sources, outputs=outputs, device=device)
+        execution = {}
+        if device is not None:
+            execution["device"] = device
+        if not require_valid_environment:
+            execution["require_valid_environment"] = require_valid_environment
+        return pipeline.run_artifacts(self, sources, outputs=outputs, **execution)
 
     def resume_operation(
         self,
         operation_id: str,
         *,
         _coordinator_request_id: str | None = None,
+        require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Resume a previously recorded resumable operation as configured."""
         operation = self.catalog.get_operation(str(operation_id))
         operation_type = str(operation["operation_type"])
+        self.environments.refresh_local()
+        if operation["environment_id"] is None and self.catalog.list_execution_attempts(str(operation_id)):
+            raise OperatorError(
+                "Cannot resume a checkpoint with unknown execution environment identity."
+            )
         selected = (
             operation["environment_id"]
             if operation["environment_id"] is not None
             else self.environments.resolve()
         )
-        if not self.environments.is_current_interpreter(selected):
+        if selected is not None and not self.environments.is_current_interpreter(selected):
             if _coordinator_request_id is not None:
                 raise OperatorError("Nested secondary resume is unsupported.")
             from text_analysis_lab.core.secondary_coordinator import delegate_resume
 
             return delegate_resume(self, selected, str(operation_id))
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
+        if selected is None:
+            raise OperatorError("Cannot resume without a verified execution environment.")
         if operation_type in {"translate", "subset"}:
             return _resume_translate(
                 self, str(operation_id),
@@ -1171,6 +1256,7 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Create a keys-only subset artifact using a boolean-mask function."""
         return _subset(
@@ -1190,6 +1276,7 @@ class Project:
             memo=memo,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def feature_subset(
@@ -1202,11 +1289,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Create a lazy positional feature view of a matrix artifact."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _feature_subset(
             self,
             source,
@@ -1229,11 +1321,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Replace the primary-key namespace without copying data or metadata."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _set_primary_keys(
             self,
             source,
@@ -1258,11 +1355,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Collapse maximal adjacent runs into a span-key table artifact."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _collapse_runs(
             self,
             source,
@@ -1286,11 +1388,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Select exact stable keys into a keys-only preserved-key child."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _select_keys(
             self,
             source,
@@ -1312,11 +1419,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Draw a random sample without replacement into one keys-only child."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _sample(
             self,
             source,
@@ -1338,11 +1450,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Restrict a source artifact to another artifact's compatible key domain."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _restrict(
             self,
             source,
@@ -1373,6 +1490,7 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Reduce an artifact to a retained key prefix using group-safe aggregation.
 
@@ -1384,6 +1502,10 @@ class Project:
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _aggregate(
             self,
             source,
@@ -1411,6 +1533,7 @@ class Project:
         memo: str | None = None,
         alias: Mapping[str, str] | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Split one source artifact into keys-only child artifacts.
 
@@ -1431,6 +1554,7 @@ class Project:
             memo=memo,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def probability_sample(
@@ -1451,6 +1575,7 @@ class Project:
         memo: str | None = None,
         alias: Mapping[str, str] | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Draw a design-aware sample and persist its inclusion probabilities."""
         return _probability_sample(
@@ -1459,6 +1584,7 @@ class Project:
             design=design, remainder_label=remainder_label,
             sample_label=sample_label, random_state=random_state,
             workers=workers, memo=memo, alias=alias, overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def probability_split(
@@ -1475,6 +1601,7 @@ class Project:
         memo: str | None = None,
         alias: Mapping[str, str] | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Draw a fixed-size probability audit sample and inclusion probabilities."""
         return _probability_split(
@@ -1490,6 +1617,7 @@ class Project:
             memo=memo,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def register_external(
@@ -1510,6 +1638,7 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Register an externally produced result as a durable TeAL artifact.
 
@@ -1521,6 +1650,10 @@ class Project:
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _register_external(
             self,
             external,
@@ -1551,11 +1684,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Import same-key measurement data aligned by stable TeAL primary keys."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _from_keyed_frame(
             self,
             source,
@@ -1579,11 +1717,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Attach descriptive metadata by stable key without copying source data."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _attach_metadata(
             self,
             source,
@@ -1608,18 +1751,24 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Interactively code every source observation as binary 0/1."""
         _label = DEFAULT_OUTPUT_LABEL
         plan = prepare_alias_plan(self, (_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _binary_code(
             self,
             source,
             text_source=text_source,
             text_field=text_field,
             instructions=instructions,
+            require_valid_environment=require_valid_environment,
             context_before=context_before,
             context_after=context_after,
             memo=memo,
@@ -1636,11 +1785,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """N-way merge compatible disjoint table artifacts into a flat keys-only artifact."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _merge(
             self,
             sources,
@@ -1660,11 +1814,16 @@ class Project:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Lazily compose same-key relational fields onto the basis row universe."""
         plan = prepare_alias_plan(self, (output_label,), alias, overwrite=overwrite)
         if plan is not None and plan.reuse:
             return reused_outputs(self, plan)[output_label]
+        self.environments.refresh_local()
+        self.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         result = _join(
             self,
             basis,
