@@ -108,6 +108,8 @@ def _pilot_code_digest() -> str:
 
 def _probe_payload() -> dict[str, Any]:
     observation = normalize_environment(observe_environment())
+    if observation.get("incomplete_distributions"):
+        raise EnvironmentRegistryError("Cannot verify incomplete child distribution metadata.")
     return {
         "protocol_version": PROTOCOL_VERSION,
         "kind": "probe",
@@ -138,6 +140,8 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
     actual = normalize_environment(payload["observation"])
     if actual["kind"] != "observed_unlocked":
         raise SecondaryCoordinatorError("Child must probe its actual installed software.")
+    if actual.get("incomplete_distributions"):
+        raise EnvironmentRegistryError("Cannot verify incomplete child distribution metadata.")
     actual_id = "env_" + fingerprint_observation(actual)
     if payload["environment_id"] != actual_id:
         raise EnvironmentRegistryError("Child's claimed environment identity disagrees with its software inventory.")
@@ -595,6 +599,8 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
         selected = message["environment_id"]
         specification = project.environments.get(selected)["observation"]
         observed = normalize_environment(observe_environment())
+        if observed.get("incomplete_distributions"):
+            raise EnvironmentRegistryError("Cannot verify incomplete child distribution metadata.")
         if specification["kind"] == "portable_locked":
             # Revalidate in the actual child process and explicitly associate
             # its observed inventory with the portable identity before writing.

@@ -276,6 +276,8 @@ def _probe(executable: Path, request: dict[str, Any]) -> dict[str, Any]:
     observed = normalize_environment(payload["observation"])
     if observed["kind"] != "observed_unlocked":
         raise ManagedEnvironmentError("Managed TeAL did not report installed software.")
+    if observed.get("incomplete_distributions"):
+        raise ManagedEnvironmentError("Cannot verify incomplete managed distribution metadata.")
     if payload.get("environment_id") != "env_" + fingerprint_observation(observed):
         raise ManagedEnvironmentError("Managed TeAL claimed identity differs from observed inventory.")
     if observed["python"]["version"] != request["python"]:

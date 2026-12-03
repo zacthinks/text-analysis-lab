@@ -70,28 +70,48 @@ def _canonical_json(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+class _IncompleteDistributionMetadata(EnvironmentRegistryError):
+    """Known metadata defect; retain only an independently observed record."""
+
+    def __init__(self, message: str, record: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.record = record
+
+
 def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
-    name = str(dist.metadata.get("Name") or "").strip()
-    version = str(dist.version or "").strip()
+    try:
+        name = str(dist.metadata.get("Name") or "").strip()
+        version = str(dist.version or "").strip()
+    except (UnicodeError, KeyError):
+        raise _IncompleteDistributionMetadata(
+            "Cannot read installed distribution name/version."
+        ) from None
     if not name or not version:
-        raise EnvironmentRegistryError(
+        raise _IncompleteDistributionMetadata(
             "Cannot fingerprint an installed distribution with missing name/version."
         )
     record: dict[str, Any] = {
         "name": _NAME_SEPARATOR.sub("-", name).lower(),
         "version": version,
     }
-    direct_text = dist.read_text("direct_url.json")
+    try:
+        direct_text = dist.read_text("direct_url.json")
+    except UnicodeError:
+        raise _IncompleteDistributionMetadata(
+            "Unreadable installed distribution origin.",
+            {**record, "direct_install": True},
+        ) from None
     if direct_text is None:
         return record
     try:
         direct = json.loads(direct_text)
         if not isinstance(direct, dict):
             raise ValueError("expected object")
-    except (ValueError, TypeError) as exc:
-        raise EnvironmentRegistryError(
-            f"Invalid direct_url.json for distribution {name!r}."
-        ) from exc
+    except (ValueError, TypeError):
+        raise _IncompleteDistributionMetadata(
+            "Invalid installed distribution direct_url.json.",
+            {**record, "direct_install": True},
+        ) from None
 
     # Never copy direct_url.url: it can contain tokens, credentials, or host paths.
     record["direct_install"] = True
@@ -116,15 +136,22 @@ def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
     # A file:// origin indicates a local installation; do not store or inspect
     # the host-specific path, which is not portable project identity.
     origin = direct.get("url")
-    if isinstance(origin, str) and urlsplit(origin).scheme == "file":
-        record["local_install"] = True
+    if isinstance(origin, str):
+        try:
+            if urlsplit(origin).scheme == "file":
+                record["local_install"] = True
+        except ValueError:
+            raise _IncompleteDistributionMetadata(
+                "Malformed installed distribution origin.",
+                {**record},
+            ) from None
     return record
 
 
 # Installation metadata is much cheaper to stat than to reparse on every
 # Project.open(). This cache never contains package source or model contents.
 _DISTRIBUTION_LOCK = RLock()
-_DISTRIBUTION_CACHE: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
+_DISTRIBUTION_CACHE: tuple[tuple[Any, ...], list[dict[str, Any]], int] | None = None
 
 
 def _distribution_metadata_signature() -> tuple[Any, ...]:
@@ -173,34 +200,48 @@ def _distribution_metadata_signature() -> tuple[Any, ...]:
     return tuple(roots)
 
 
-def _installed_distributions() -> list[dict[str, Any]]:
-    """Reuse parsed inventory only while installation metadata is unchanged."""
+def _installed_distributions() -> tuple[list[dict[str, Any]], int]:
+    """Cache the observed inventory and its incomplete-distribution count."""
     global _DISTRIBUTION_CACHE
     with _DISTRIBUTION_LOCK:
         signature = _distribution_metadata_signature()
         if _DISTRIBUTION_CACHE is None or _DISTRIBUTION_CACHE[0] != signature:
-            records = sorted(
-                (_distribution_record(dist) for dist in metadata.distributions()),
-                key=_canonical_json,
-            )
-            _DISTRIBUTION_CACHE = (signature, records)
-        return [record.copy() for record in _DISTRIBUTION_CACHE[1]]
+            records = []
+            incomplete = 0
+            for dist in metadata.distributions():
+                try:
+                    records.append(_distribution_record(dist))
+                except _IncompleteDistributionMetadata as exc:
+                    incomplete += 1
+                    if exc.record is not None:
+                        records.append(exc.record)
+            records.sort(key=_canonical_json)
+            _DISTRIBUTION_CACHE = (signature, records, incomplete)
+        return [record.copy() for record in _DISTRIBUTION_CACHE[1]], _DISTRIBUTION_CACHE[2]
 
 
 def observe_environment() -> dict[str, Any]:
     """Observe the current interpreter without reading unrelated environment vars.
 
-    Captures the whole installed distribution inventory so that changing any
-    installed package version produces a new historical identity. Version 1
-    fingerprints are software observations, not a portable lockfile.
+    Records available installed metadata, not a portable lockfile. A nonzero
+    incomplete_distributions count explicitly marks missing identity/origin
+    information without persisting malformed metadata or host-specific paths.
     """
     try:
-        distributions = _installed_distributions()
+        distributions, incomplete = _installed_distributions()
         try:
             teal_version = metadata.version("text-analysis-lab")
+            if not isinstance(teal_version, str) or not teal_version.strip():
+                raise EnvironmentRegistryError("Cannot observe the installed TeAL version.")
+            if incomplete:
+                teal_name = metadata.distribution("text-analysis-lab").metadata.get("Name")
+                if not teal_name or _NAME_SEPARATOR.sub("-", teal_name.strip()).lower() != "text-analysis-lab":
+                    raise EnvironmentRegistryError("Cannot observe the installed TeAL name.")
         except metadata.PackageNotFoundError:
             teal_version = "0+unknown"
-        return {
+        except (UnicodeError, KeyError):
+            raise EnvironmentRegistryError("Cannot observe the installed TeAL identity.") from None
+        result = {
             "schema_version": OBSERVATION_SCHEMA_VERSION,
             "kind": "observed_unlocked",
             "python": {
@@ -212,6 +253,9 @@ def observe_environment() -> dict[str, Any]:
             },
             "distributions": distributions,
         }
+        if incomplete:
+            result["incomplete_distributions"] = incomplete
+        return result
     except EnvironmentRegistryError:
         raise
     except (OSError, ValueError, TypeError) as exc:
@@ -449,6 +493,8 @@ def normalize_environment(observation: dict[str, Any]) -> dict[str, Any]:
     expected = {"schema_version", "kind", "python", "teal"}
     if kind == "observed_unlocked":
         expected.add("distributions")
+        if "incomplete_distributions" in observation:
+            expected.add("incomplete_distributions")
     else:
         expected.update({"extras", "lock"})
     if set(observation) != expected:
@@ -470,6 +516,11 @@ def normalize_environment(observation: dict[str, Any]) -> dict[str, Any]:
     }
     if kind == "observed_unlocked":
         result["distributions"] = _normalize_distribution_records(observation["distributions"])
+        if "incomplete_distributions" in observation:
+            incomplete = observation["incomplete_distributions"]
+            if type(incomplete) is not int or incomplete <= 0:
+                raise EnvironmentRegistryError("Invalid incomplete-distribution count.")
+            result["incomplete_distributions"] = incomplete
         return result
 
     # A portable lock hashes only its canonical software specification, never
@@ -852,7 +903,8 @@ class EnvironmentRegistry:
         must match a recorded realization, and TeAL source must be immutable.
         """
         spec = self.get(environment_id)["observation"]
-        if (spec["kind"] != "portable_locked"
+        if (observed.get("incomplete_distributions")
+                or spec["kind"] != "portable_locked"
                 or spec["python"] != observed["python"]
                 or spec["teal"]["version"] != observed["teal"]["version"]):
             return False
@@ -939,7 +991,8 @@ class EnvironmentRegistry:
                 "installed_metadata_match"
                 if observation["kind"] == "portable_locked"
                 and row["environment_id"] == self._opening_id
-                else "observed_inventory"
+                else ("observed_incomplete_inventory" if observation.get("incomplete_distributions")
+                      else "observed_inventory")
                 if observation["kind"] == "observed_unlocked"
                 and row["environment_id"] == self._observed_id
                 else "not_verified"

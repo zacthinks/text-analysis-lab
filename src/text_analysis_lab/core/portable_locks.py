@@ -311,7 +311,8 @@ def matches_installed(spec: dict[str, Any], observed: dict[str, Any]) -> bool:
     for this OS and the *child* Python patch, not the parent's Python patch.
     This establishes metadata/lock conformance, not installed wheel-byte proof.
     """
-    if (spec["python"] != observed["python"] or
+    if (observed.get("incomplete_distributions") or
+            spec["python"] != observed["python"] or
             spec["teal"]["version"] != observed["teal"]["version"]):
         return False
     teals = [d for d in observed["distributions"] if d["name"] == "text-analysis-lab"]
