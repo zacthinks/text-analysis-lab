@@ -655,3 +655,48 @@ def test_portable_child_adopts_verified_realization_with_distinct_platform(
     )
     assert reopened.returncode == 0, reopened.stderr
     assert reopened.stdout.strip().splitlines()[-1] == portable
+
+
+@pytest.mark.acceptance
+def test_valid_selected_child_from_degenerate_parent(two_interpreters, tmp_path, monkeypatch):
+    """Real same-version child remains strict even when parent inventory is invalid."""
+    from text_analysis_lab.core.environments import InvalidEnvironmentError
+
+    project_path, source_id, executable, _, b, child_site = two_interpreters
+    parent_only = tmp_path / "parent-only"
+    parent_only.mkdir()
+    (parent_only / "tornado-6.6.1.dist-info").mkdir()
+    # The fixture's PYTHONPATH is unchanged, so this corruption is parent-only.
+    monkeypatch.syspath_prepend(str(parent_only))
+
+    with Project.open(project_path, require_valid_environment=False) as project:
+        history = {row["environment_id"] for row in project.environments.list()}
+        assert project.environments.opening_id is None
+        assert project.environments.default is None
+        with pytest.raises(InvalidEnvironmentError):
+            project.translate(TextLength({"text": "words"}), source_id)
+
+        project.environments.bind_interpreter(b, executable)
+        output = project.translate(
+            TextLength({"text": "words"}), source_id, environment=b,
+        )["output"]
+        operation = project.operation_for_artifact(output)
+        assert operation["environment_id"] == b
+        assert project.execution_attempts(operation["operation_id"])[0]["environment_id"] == b
+        assert project.environments.opening_id is None
+        assert project.environments.default is None
+        assert {row["environment_id"] for row in project.environments.list()} == history
+
+        project.environments.set_default(b)
+        second = project.translate(TextLength({"text": "words"}), source_id)["output"]
+        assert project.operation_for_artifact(second)["environment_id"] == b
+
+        # An explicit opt-out never authorizes an invalid selected child.
+        (child_site / "broken-child-1.0.dist-info").mkdir()
+        before = project.list_operations()
+        with pytest.raises((EnvironmentRegistryError, SecondaryCoordinatorError)):
+            project.translate(
+                TextLength({"text": "words"}), source_id, environment=b,
+                require_valid_environment=False,
+            )
+        assert project.list_operations() == before
