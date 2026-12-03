@@ -1143,7 +1143,8 @@ class Project:
                 self, translator, sources, workers=workers, batch_size=batch_size,
                 batch_by=batch_by, max_outstanding_units=max_outstanding_units,
                 memo=memo, alias=alias, overwrite=overwrite,
-                require_valid_environment=require_valid_environment, **params,
+                require_valid_environment=require_valid_environment,
+                _selected_environment_id=selected, **params,
             )
         return _translate(
             self,
@@ -1159,6 +1160,7 @@ class Project:
             freeze_device=freeze_device,
             coordinator_request_id=_coordinator_request_id,
             require_valid_environment=require_valid_environment,
+            _selected_environment_id=selected,
             **params,
         )
 
@@ -1195,7 +1197,7 @@ class Project:
             raise PipelineError(
                 f"run_pipeline(...) requires a Pipeline; got {type(pipeline).__name__}."
             )
-        execution = {}
+        execution: dict[str, Any] = {}
         if device is not None:
             execution["device"] = device
         if type(require_valid_environment) is not bool:
