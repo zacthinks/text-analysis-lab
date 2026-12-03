@@ -144,14 +144,26 @@ def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
         raise InvalidEnvironmentError("direct_url.json has malformed url")
     if scheme in {"http", "https", "ssh", "git"} and not urlsplit(origin).hostname:
         raise InvalidEnvironmentError("direct_url.json has missing URL host")
-    for field in ("dir_info", "vcs_info", "archive_info"):
-        if field in direct and not isinstance(direct[field], dict):
-            raise InvalidEnvironmentError(f"direct_url.json has invalid {field}")
+    origin_fields = ("dir_info", "vcs_info", "archive_info")
+    present = [field for field in origin_fields if field in direct]
+    if len(present) != 1:
+        raise InvalidEnvironmentError(
+            "direct_url.json requires exactly one of dir_info, vcs_info or archive_info"
+        )
+    field = present[0]
+    if not isinstance(direct[field], dict):
+        raise InvalidEnvironmentError(f"direct_url.json has invalid {field}")
+    if "subdirectory" in direct and (
+        not isinstance(direct["subdirectory"], str) or not direct["subdirectory"]
+    ):
+        raise InvalidEnvironmentError("direct_url.json has invalid subdirectory")
 
     # Never copy direct_url.url: it can contain tokens, credentials, or host paths.
     record["direct_install"] = True
     dir_info = direct.get("dir_info")
     if isinstance(dir_info, dict):
+        if scheme != "file":
+            raise InvalidEnvironmentError("direct_url.json directory origin requires a file URL")
         editable = dir_info.get("editable", False)
         if type(editable) is not bool:
             raise InvalidEnvironmentError("direct_url.json has invalid editable flag")
@@ -160,18 +172,30 @@ def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
     if isinstance(vcs_info, dict):
         vcs_type = vcs_info.get("vcs")
         commit = vcs_info.get("commit_id")
-        if not isinstance(vcs_type, str) or not vcs_type:
-            raise InvalidEnvironmentError("direct_url.json has missing or invalid VCS")
-        if not isinstance(commit, str) or not commit:
+        if not isinstance(vcs_type, str) or vcs_type not in {"git", "hg", "svn", "bzr"}:
+            raise InvalidEnvironmentError("direct_url.json has missing or unsupported VCS")
+        if not isinstance(commit, str) or not commit.strip():
             raise InvalidEnvironmentError("direct_url.json has missing or invalid commit ID")
-        if vcs_type in {"git", "hg", "svn", "bzr"}:
-            record["vcs"] = vcs_type
+        if "requested_revision" in vcs_info and (
+            not isinstance(vcs_info["requested_revision"], str)
+            or not vcs_info["requested_revision"]
+        ):
+            raise InvalidEnvironmentError("direct_url.json has invalid requested revision")
+        record["vcs"] = vcs_type
         if vcs_type in {"git", "hg"} and not _SAFE_COMMIT.fullmatch(commit):
             raise InvalidEnvironmentError("direct_url.json has malformed VCS commit ID")
         if _SAFE_COMMIT.fullmatch(commit):
             record["vcs_commit"] = commit.lower()
     archive_info = direct.get("archive_info")
     if isinstance(archive_info, dict):
+        if "hash" in archive_info:
+            legacy_hash = archive_info["hash"]
+            if not isinstance(legacy_hash, str) or not re.fullmatch(
+                r"[a-zA-Z0-9_-]+=[a-fA-F0-9]+", legacy_hash
+            ):
+                raise InvalidEnvironmentError("direct_url.json has malformed archive hash")
+            if legacy_hash.startswith("sha256=") and len(legacy_hash.split("=", 1)[1]) != 64:
+                raise InvalidEnvironmentError("direct_url.json has malformed SHA-256")
         hashes = archive_info.get("hashes")
         if "hashes" in archive_info and not isinstance(hashes, dict):
             raise InvalidEnvironmentError("direct_url.json has invalid archive hashes")
