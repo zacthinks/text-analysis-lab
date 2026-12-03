@@ -26,6 +26,7 @@ from text_analysis_lab.translators.feature_trimmer import FeatureTrimmer
 from text_analysis_lab.translators.feature_matrix import FeatureMatrix
 from text_analysis_lab.translators.fitted_predictor import FittedPredictor
 from text_analysis_lab.translators.function_mapper import FunctionMapper
+from text_analysis_lab.translators.geco_frozen_geometry import GeCoFrozenGeometry
 from text_analysis_lab.translators.geco_predictor import GeCoPredictor
 from text_analysis_lab.translators.gaussian_mixture import GaussianMixture
 from text_analysis_lab.translators.hdbscan import HDBSCAN
@@ -96,6 +97,7 @@ __all__ = [
     "FeatureMatrix",
     "FittedPredictor",
     "FunctionMapper",
+    "GeCoFrozenGeometry",
     "GeCoPredictor",
     "LatentSemanticAnalysis",
     "LocalWord2Vec",
