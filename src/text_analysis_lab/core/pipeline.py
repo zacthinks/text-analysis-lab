@@ -617,11 +617,14 @@ class Pipeline:
         *,
         outputs: Sequence[str] | None = None,
         device: str | None = None,
+        require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Execute selected outputs through ordinary Project.translate(...) calls."""
         # Guard before preparing any stage; the selected default cannot run
         # under a different interpreter until environment routing exists.
-        project.environments.require_local_execution()
+        project.environments.require_local_execution(
+            require_valid_environment=require_valid_environment,
+        )
         external = self._normalize_artifact_sources(project, sources)
         selected = self._select_outputs(outputs)
         required = self._required_stages(selected.values())
@@ -651,6 +654,8 @@ class Pipeline:
                 if device is not None and stage.translator.supports_execution_device()
                 else {}
             )
+            if not require_valid_environment:
+                execution['require_valid_environment'] = False
             produced = project.translate(stage.translator, bound, **execution)
             for label, artifact in produced.items():
                 stage_values[(stage_name, label)] = artifact
