@@ -724,6 +724,33 @@ class EnvironmentRegistry:
         from text_analysis_lab.core.external_environments import plan_from_file
         return plan_from_file(source, python=python)
 
+    def export(
+        self, destination: str | Path, *, environment: str | None = None,
+        format: str = "uv.lock", sources: dict[str, str] | None = None,
+    ) -> Path:
+        """Export a reconstruction recipe, not a registered software identity.
+
+        Omit environment to observe the actual opening interpreter afresh,
+        independently of the selected execution default. An explicit name or
+        ID exports its historical installed observation without executing it.
+        A verified retained external lock is preferred to generated resolution.
+        Direct sources whose URLs were deliberately omitted from provenance
+        require explicit safe source references.
+        """
+        from text_analysis_lab.core import environment_interchange, external_environments
+
+        if environment is None:
+            observed = normalize_observed(observe_environment())
+        else:
+            observed = normalize_observed(self._select_observed(environment)["observation"])
+        if format == "uv.lock" and sources is None:
+            retained = external_environments.export_cached_lock(observed, destination)
+            if retained is not None:
+                return retained
+        return environment_interchange.export_observation(
+            observed, destination, format=format, sources=sources,
+        )
+
     def create_from_file(
         self, source: str | Path, *,
         name: str | None = None, python: str | None = None,
