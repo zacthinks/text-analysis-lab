@@ -592,9 +592,13 @@ def find_cached_portable_interpreter(registry: Any, environment_id: str) -> Path
                 registry.verify_observed_executor(
                     environment_id, observed, "env_" + fingerprint_observation(observed),
                 )
-                return managed._interpreter(target)
+                executable = managed._interpreter(target)
+                if not executable.is_file() or not os.access(executable, os.X_OK):
+                    raise managed.ManagedEnvironmentError("Portable interpreter is missing or not executable.")
+                return executable
         except (OSError, ValueError, KeyError, EnvironmentRegistryError) as exc:
-            first_failure = exc
+            if first_failure is None:
+                first_failure = exc
     if first_failure is not None:
         raise managed.ManagedEnvironmentError("Previously published portable installation failed re-verification.") from first_failure
     return None

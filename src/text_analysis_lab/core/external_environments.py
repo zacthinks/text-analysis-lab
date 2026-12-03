@@ -22,6 +22,7 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from text_analysis_lab.core import managed_environments as managed
 from text_analysis_lab.core.environments import (
+    InvalidEnvironmentError,
     fingerprint_observation,
     _canonical_json,
     normalize_observed,
@@ -167,6 +168,8 @@ def _probe(executable: Path, python: str | None) -> dict[str, Any]:
     )
     try:
         observed = normalize_observed(json.loads(output.splitlines()[-1]))
+    except InvalidEnvironmentError as exc:
+        raise managed.ManagedEnvironmentError(f"Cannot verify installed dependency inventory: {exc}") from exc
     except (ValueError, IndexError, KeyError, TypeError) as exc:
         raise managed.ManagedEnvironmentError("Cannot verify installed dependency inventory.") from exc
     if observed["kind"] != "observed_unlocked" or (python is not None and observed["python"]["version"] != python):
@@ -304,18 +307,29 @@ def find_cached_external_interpreter(environment_id: str) -> Path | None:
         marker_path = target / "external.json"
         if not marker_path.is_file():
             continue
+        # An unreadable or unrelated marker cannot identify a candidate
+        # for this selected inventory. Only report failures of matching caches.
         try:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(marker, dict) or marker.get("observed_fingerprint") != environment_id[4:]:
+            continue
+        try:
             request = marker["request"]
-            if (marker.get("observed_fingerprint") != environment_id[4:]
-                    or managed._request_key(request) != target.name):
-                continue
+            if not isinstance(request, dict) or managed._request_key(request) != target.name:
+                raise managed.ManagedEnvironmentError("External cache request key differs.")
             with managed._request_lock(root / "locks" / (target.name + ".lock")):
                 observed = _verify(target, request, managed._uv())
-                if fingerprint_observation(observed) == environment_id[4:]:
-                    return managed._interpreter(target)
+                if fingerprint_observation(observed) != environment_id[4:]:
+                    raise managed.ManagedEnvironmentError("External environment installed inventory differs from selected identity.")
+                executable = managed._interpreter(target)
+                if not executable.is_file() or not os.access(executable, os.X_OK):
+                    raise managed.ManagedEnvironmentError("External interpreter is missing or not executable.")
+                return executable
         except (OSError, ValueError, TypeError, KeyError, managed.ManagedEnvironmentError) as exc:
-            first_failure = exc
+            if first_failure is None:
+                first_failure = exc
     if first_failure is not None:
         raise managed.ManagedEnvironmentError(
             "External managed installation failed cache re-verification."

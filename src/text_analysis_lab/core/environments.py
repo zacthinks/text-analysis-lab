@@ -879,17 +879,41 @@ class EnvironmentRegistry:
             # *registered observed identity* and fully reverify the installation
             # before installing a new session-only binding. Unmanaged and
             # unverified environments still require an explicit binding.
-            from text_analysis_lab.core.managed_environments import find_cached_interpreter
+            from text_analysis_lab.core.managed_environments import (
+                ManagedEnvironmentError, find_cached_interpreter,
+            )
+            from text_analysis_lab.core.external_environments import find_cached_external_interpreter
+            from text_analysis_lab.core.portable_locks import find_cached_portable_interpreter
 
-            path = find_cached_interpreter(environment_id)
-            if path is None:
-                from text_analysis_lab.core.external_environments import find_cached_external_interpreter
-                path = find_cached_external_interpreter(environment_id)
-            if path is None:
-                from text_analysis_lab.core.portable_locks import find_cached_portable_interpreter
-                path = find_cached_portable_interpreter(self, environment_id)
-            if path is not None:
-                self.bind_interpreter(environment_id, path)
+            # Each finder independently verifies candidates for this exact ID.
+            # A failed cache class is not evidence against another installation.
+            # Do not catch general registry errors (e.g. corrupt selected rows).
+            failures: list[tuple[str, ManagedEnvironmentError]] = []
+            for kind, discover in (
+                ("managed", lambda: find_cached_interpreter(environment_id)),
+                ("external", lambda: find_cached_external_interpreter(environment_id)),
+                ("portable", lambda: find_cached_portable_interpreter(self, environment_id)),
+            ):
+                try:
+                    candidate = discover()
+                    if candidate is None:
+                        continue
+                    if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                        raise ManagedEnvironmentError("Discovered interpreter is missing or not executable.")
+                except ManagedEnvironmentError as exc:
+                    failures.append((kind, exc))
+                    continue
+                self.bind_interpreter(environment_id, candidate)
+                path = candidate
+                break
+            if path is None and failures:
+                details = "; ".join(f"{kind}: {exc}" for kind, exc in failures)
+                raise ManagedEnvironmentError(
+                    f"Cached interpreters for {environment_id!r} failed re-verification "
+                    f"({details}). No verified installation was found. "
+                    "Inspect the matching caches or explicitly bind a verified interpreter; "
+                    "no installation was changed."
+                ) from failures[0][1]
         if path is None:
             raise EnvironmentRegistryError(
                 f"Environment {environment_id!r} has no bound Python interpreter. "
