@@ -616,26 +616,67 @@ class EnvironmentRegistry:
     Switching the default never switches the running Python interpreter.
     """
 
-    def __init__(self, catalog: ProjectCatalog) -> None:
+    def __init__(
+        self, catalog: ProjectCatalog, *, require_valid_environment: bool = True,
+    ) -> None:
         self._catalog = catalog
-        observed = normalize_environment(observe_environment())
+        self._observed_id: str | None = None
+        self._opening_id: str | None = None
+        self._default_id: str | None = None
+        self._explicit_default = False
+        self._invalid_observation: InvalidEnvironmentError | None = None
+        self._interpreter_bindings: dict[str, Path] = {}
+        self.refresh_local()
+        self.check_local_validity(require_valid_environment=require_valid_environment)
+
+    def refresh_local(self) -> None:
+        """Re-observe local metadata; never register an incomplete inventory."""
+        try:
+            observed = normalize_environment(observe_environment())
+        except InvalidEnvironmentError as exc:
+            self._invalid_observation = exc
+            self._observed_id = self._opening_id = None
+            if not self._explicit_default:
+                self._default_id = None
+            self._sync_local_context()
+            return
+        self._invalid_observation = None
         fingerprint = fingerprint_observation(observed)
-        self._observed_id = catalog.register_environment(
+        if self._observed_id == "env_" + fingerprint:
+            return
+        self._observed_id = self._catalog.register_environment(
             fingerprint=fingerprint,
             schema_version=OBSERVATION_SCHEMA_VERSION,
             observation_json=_canonical_json(observed),
         )
         self._opening_id = self._observed_id
         matching = [
-            candidate for candidate in catalog.portable_realizations_for(self._observed_id)
+            candidate for candidate in self._catalog.portable_realizations_for(self._observed_id)
             if self._matches_portable(candidate, observed)
         ]
         # Do not select one of several ambiguous matched portable specifications.
         if len(matching) == 1:
             self._opening_id = matching[0]
-        self._default_id = self._opening_id
-        # Machine-local, per-Project references; never written to SQLite.
-        self._interpreter_bindings: dict[str, Path] = {}
+        if not self._explicit_default:
+            self._default_id = self._opening_id
+        self._sync_local_context()
+
+    def _sync_local_context(self) -> None:
+        platform_id = getattr(self._catalog, "_execution_platform_id", None)
+        if platform_id is not None:
+            self._catalog.set_execution_context(self._opening_id, platform_id)
+
+    def check_local_validity(self, *, require_valid_environment: bool = True) -> str | None:
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
+        if require_valid_environment and self._invalid_observation is not None:
+            raise InvalidEnvironmentError(
+                f"{self._invalid_observation}\n"
+                "To proceed explicitly without software environment provenance, "
+                "pass require_valid_environment=False to this invocation. "
+                "Opening and operation permissions are independent."
+            ) from None
+        return self._opening_id
 
     def plan(
         self, *, python: str | None = None, teal: str | None = None,
@@ -755,7 +796,7 @@ class EnvironmentRegistry:
         return create_from_specification(self, self.resolve(environment_id))
 
     @property
-    def opening_id(self) -> str:
+    def opening_id(self) -> str | None:
         """Registered identity of the interpreter running this Project instance."""
         return self._opening_id
 
@@ -784,8 +825,10 @@ class EnvironmentRegistry:
             return False
         return self._matches_portable(portable_id, observed)
 
-    def equivalent_executor_identities(self, expected: str, actual: str) -> bool:
+    def equivalent_executor_identities(self, expected: str | None, actual: str | None) -> bool:
         """Check a same-installation observed/portable pair from the R0 registry."""
+        if expected is None or actual is None:
+            return False
         expected, actual = self.resolve(expected), self.resolve(actual)
         if expected == actual:
             return True
@@ -796,7 +839,7 @@ class EnvironmentRegistry:
                 )
         return False
 
-    def is_current_interpreter(self, environment_id: str) -> bool:
+    def is_current_interpreter(self, environment_id: str | None) -> bool:
         """Whether a selector is the verified running interpreter.
 
         The current portable logical ID and its original observed inventory
@@ -804,6 +847,8 @@ class EnvironmentRegistry:
         silently become the current choice. Re-observe before accepting that
         alias so installed-package drift cannot exploit a historical mapping.
         """
+        if environment_id is None or self._opening_id is None:
+            return False
         environment_id = self.resolve(environment_id)
         if environment_id == self._opening_id:
             return True
@@ -817,16 +862,19 @@ class EnvironmentRegistry:
             environment_id, self._opening_id, observed_id=self._observed_id,
         )
 
-    def require_local_execution(self, environment_id: str | None = None) -> str:
+    def require_local_execution(
+        self, environment_id: str | None = None, *, require_valid_environment: bool = True,
+    ) -> str | None:
         """Resolve the selector; fail before scientific work when it is not local.
 
         Setting a default or supplying an override never starts another
         interpreter. That execution route is not yet implemented.
         """
-        selected = (
-            self._default_id if environment_id is None
-            else self.get(environment_id)["environment_id"]
-        )
+        self.refresh_local()
+        selected = self.resolve(environment_id)
+        self.check_local_validity(require_valid_environment=require_valid_environment)
+        if selected is None:
+            return None
         if not self.is_current_interpreter(selected):
             raise EnvironmentRegistryError(
                 f"Selected environment {selected!r} is registered but is not "
@@ -836,7 +884,7 @@ class EnvironmentRegistry:
             )
         return selected
 
-    def resolve(self, environment_id: str | None = None) -> str:
+    def resolve(self, environment_id: str | None = None) -> str | None:
         """Resolve an explicit registered ID or this instance's active default."""
         if environment_id is None:
             return self._default_id
@@ -959,7 +1007,7 @@ class EnvironmentRegistry:
         """
         environment_id = self.resolve(environment_id)
         observed = normalize_environment(observe_environment())
-        if fingerprint_observation(observed) != self._catalog.get_environment(
+        if self._observed_id is None or fingerprint_observation(observed) != self._catalog.get_environment(
             self._observed_id
         )["fingerprint"]:
             raise EnvironmentRegistryError(
@@ -1038,12 +1086,13 @@ class EnvironmentRegistry:
         return self._public_row(row)
 
     @property
-    def default(self) -> dict[str, Any]:
+    def default(self) -> dict[str, Any] | None:
         """The active default for this Project instance, not a durable setting."""
-        return self.get(self._default_id)
+        return self.get(self._default_id) if self._default_id is not None else None
 
     def set_default(self, environment_id: str) -> dict[str, Any]:
         """Select any registered historical entry; no execution is implied."""
         environment = self.get(environment_id)
         self._default_id = environment["environment_id"]
+        self._explicit_default = True
         return environment
