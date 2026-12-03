@@ -254,7 +254,7 @@ def export_observation(
             _verify_generated_lock(file.read_bytes(), recipe)
             validate_lock_sources(file.read_bytes())
         else:
-            file.write_text(requirements_text(recipe), encoding="utf-8")
+            file.write_bytes(requirements_text(recipe).encode("utf-8"))
         companion = {
             "schema": 1,
             "relationship": "generated_from_observation",
@@ -398,7 +398,7 @@ def parse_companion(raw: bytes, dependency_bytes: bytes, *, is_lock: bool) -> di
     if is_lock:
         validate_lock_sources(dependency_bytes)
         _verify_generated_lock(dependency_bytes, companion)
-    elif requirements_text(companion).encode("utf-8") != dependency_bytes:
+    elif requirements_text(companion).encode("utf-8") != dependency_bytes.replace(b"\r\n", b"\n"):
         raise EnvironmentExportError("Companion pins do not match requirements file contents.")
     return companion
 
