@@ -882,6 +882,33 @@ class LinkedGeCoWorkspace:
                 continue
         return sorted(candidates, key=lambda item: item["label"].casefold())
 
+    def export_geometry(self, name: str | int):
+        """Export retained GeCo text geometry as an inference-only TeAL translator.
+
+        Local exports retain fitted state; external exports replay the owning
+        TeAL project's frozen Pipeline. Historical unpinned sentence encoders
+        cannot establish immutable model identity and are not substituted.
+        """
+        from text_analysis_lab.translators.geco_frozen_geometry import GeCoFrozenGeometry
+
+        method = getattr(self._coder, "export_geometry", None)
+        if not callable(method):
+            raise GeCoIntegrationError(
+                "Installed GeCo does not support versioned frozen geometry export. Update GeCo."
+            )
+        if "text_field" not in self._manifest:
+            raise GeCoIntegrationError("Linked GeCo workspace has no declared text field.")
+        exported = method(name)
+        translator = GeCoFrozenGeometry(
+            exported, text_field=self._manifest["text_field"],
+            workspace_name=self.name, project_id=self._project.project_id,
+        )
+        if exported.kind == "external":
+            if self._provider is None:
+                raise GeCoIntegrationError("External geometry requires its original TeAL provider.")
+            translator.prepare_for_translation(project=self._project, sources={})
+        return translator
+
     def validate_text_replay(self, geometry: BaseArtifact | str) -> None:
         """Verify that a frozen text-to-numeric replay works for this workspace.
 
