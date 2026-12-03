@@ -285,11 +285,11 @@ class _FakeGeometricCoder:
         self.closed = True
 
 
-def _seed_table(project: teal.Project):
+def _seed_table(project: teal.Project, *, texts=None):
     rows = pd.DataFrame(
         {
             "row_id": list(range(10)),
-            "text": [f"document {i}" for i in range(10)],
+            "text": texts if texts is not None else [f"document {i}" for i in range(10)],
             "year": [2020 + (i % 3) for i in range(10)],
         }
     )
@@ -1403,3 +1403,180 @@ def test_create_rejects_half_state_and_preserves_explicit_overwrite(tmp_path, mo
             manager.create("example", **options)
         assert manifest_path.read_bytes() == before
         assert not (replacement.path / "project.sqlite3").exists()
+
+
+def test_real_geco_repeat_create_preserves_persisted_judgments_and_fit(
+    tmp_path: Path, monkeypatch,
+):
+    geometric_coder = pytest.importorskip("geometric_coder")
+    from sklearn.tree import DecisionTreeClassifier
+    from text_analysis_lab.translators.argmax import ArgMax
+    import text_analysis_lab.integrations.geco as bridge
+
+    path = tmp_path / "real_reuse"
+    texts = [
+        "excellent clear useful", "bad confusing weak",
+        "excellent helpful strong", "terrible unclear weak",
+        "helpful clear useful", "bad difficult confusing",
+        "strong helpful excellent", "weak confusing difficult",
+        "excellent clear strong", "bad weak",
+    ]
+
+    def snapshot(linked):
+        coder = linked.coder
+        return {
+            "manifest": linked.manifest,
+            "project": coder.database.project_metadata(),
+            "observations": [
+                (row["observation_id"], row["unit_id"], row["user_key"])
+                for row in coder.database.list_observations()
+            ],
+            "codes": coder.codes(),
+            "annotations": coder.current_annotations(),
+            "geometries": coder.geometries(public_only=False),
+            "views": coder.views(),
+            "topics": coder.topic_models(),
+            "predictors": coder.predictors(),
+            "fits": coder.database.list_classifier_fits(),
+        }
+
+    def export_prediction(linked, predictor_id):
+        coder = linked.coder
+        ref = next(row for row in coder.predictors() if row.id == predictor_id)
+        exported = coder.export_predictor(ref)
+        keys = [{"row_id": i} for i in (9, 8, 3, 0)]
+        inputs = [
+            linked.external_provider.geometry_matrix(source.external_ref, keys)
+            for source in exported.sources
+        ]
+        return exported.members[0].classifier_fit_id, exported.predict_batch(inputs).probability
+
+    with teal.Project.create(path, name="real_reuse") as project:
+        docs = _seed_table(project, texts=texts)
+        counts = project.translate(CountVectorizer(text_field="text"), docs)["output"]
+        dominant = project.translate(ArgMax(), counts)["output"]
+        coordinates = np.column_stack([np.arange(10), -np.arange(10)]).astype(float)
+        view = _seed_matrix(project, "reuse_view", "view", coordinates, columns=["x", "y"])
+        other_view = _seed_matrix(
+            project, "other_view", "other view", -coordinates, columns=["x", "y"],
+        )
+        options = dict(
+            documents=docs.artifact_id, text_field="text", metadata_fields=["year"],
+            geometry=counts.artifact_id, geometry_name="lexical",
+            projections={"plot": view.artifact_id},
+            topic_models={
+                "topics": {
+                    "membership": counts.artifact_id,
+                    "dominant": dominant.artifact_id,
+                    "topic_labels": {"excellent": "Excellent"},
+                },
+            },
+        )
+        linked = project.geco.create("coding", **options)
+        coder = linked.coder
+        code_id = coder.create_code("quality")
+        observations = coder.database.list_observations()
+        assert [row["user_key"]["row_id"] for row in observations] == list(range(10))
+        events = [
+            coder.annotate(
+                row["observation_id"], code_id,
+                "positive" if i % 2 == 0 else "negative",
+            )
+            for i, row in enumerate(observations[:8])
+        ]
+        geometry_id = coder.geometries()[0]["geometry_id"]
+        predictor_id = coder.create_classifier_spec(
+            code_id=code_id, name="retained tree", geometry_id=geometry_id,
+            algorithm="decision_tree", hyperparameters={"threshold": 0.5},
+        )
+        fit = coder.train_classifier(code_id=code_id, classifier_spec_id=predictor_id)
+        expected = snapshot(linked)
+        assert len(expected["annotations"]) == len(events) == 8
+        assert {row["annotation_event_id"] for row in expected["annotations"]} == set(events)
+        assert all(row["origin"] == "human_direct" for row in expected["annotations"])
+        assert len(expected["fits"]) == 1
+        fit_id, probability = export_prediction(linked, predictor_id)
+        assert fit_id == fit["classifier_fit_id"]
+        assert len(probability) == 4
+        assert np.ptp(probability) > 0
+        workspace_path = linked.path
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Repeat creation attempted to recreate, register or refit")
+
+        for method in (
+            "create_external", "register_external_geometry", "register_external_view",
+            "register_topic_model", "train_classifier", "train_classifier_committee",
+        ):
+            monkeypatch.setattr(geometric_coder.GeometricCoder, method, forbidden)
+        monkeypatch.setattr(DecisionTreeClassifier, "fit", forbidden)
+        monkeypatch.setattr(bridge.GeCoManager, "_source_document_frame", forbidden)
+        assert project.geco.create("coding", **options) is linked
+        assert snapshot(linked) == expected
+        linked.close()
+
+    with teal.Project.open(path) as project:
+        reopened = project.geco.create("coding", **options)
+        assert reopened.coder is not coder
+        assert reopened.path == workspace_path
+        assert snapshot(reopened) == expected
+        reopened_fit, reopened_probability = export_prediction(reopened, predictor_id)
+        assert reopened_fit == fit_id
+        np.testing.assert_array_equal(reopened_probability, probability)
+
+        for changes in (
+            {"projections": {"plot": other_view.artifact_id}},
+            {"projections": {"missing": view.artifact_id}},
+            {"topic_models": {
+                "topics": {
+                    "membership": counts.artifact_id,
+                    "dominant": dominant.artifact_id,
+                    "topic_labels": {"excellent": "Different label"},
+                },
+            }},
+            {"topic_models": {
+                "missing": options["topic_models"]["topics"],
+            }},
+        ):
+            with pytest.raises(GeCoIntegrationError, match="incompatible"):
+                project.geco.create("coding", **dict(options, **changes))
+        assert snapshot(reopened) == expected
+        assert project.geco.create(
+            "coding", documents=docs.artifact_id, text_field="text", metadata_fields=["year"],
+        ) is reopened
+        assert snapshot(reopened) == expected
+
+
+def test_create_rejects_orphan_manifest_and_focus_mode(tmp_path, monkeypatch):
+    import text_analysis_lab.integrations.geco as bridge
+
+    _FakeGeometricCoder._registry.clear()
+    monkeypatch.setattr(bridge, "_load_geometric_coder", lambda: _FakeGeometricCoder)
+    monkeypatch.setattr(bridge, "_installed_geco_version", lambda: "0.next-test")
+    with teal.Project.create(tmp_path / "manifest_cases", name="manifest_cases") as project:
+        docs = _seed_table(project)
+        options = dict(documents=docs, text_field="text")
+        manager = project.geco
+        linked = manager.create("existing", **options)
+        orphan = dict(
+            linked.manifest, name="orphan",
+            workspace_path=str(manager._workspace_path("orphan").relative_to(manager.root)),
+        )
+        manager._write_manifest(orphan)
+        orphan_path = manager._manifest_path("orphan")
+        original = orphan_path.read_bytes()
+        with pytest.raises(GeCoIntegrationError, match="incomplete"):
+            manager.create("orphan", **options)
+        assert orphan_path.read_bytes() == original
+        assert not manager._workspace_path("orphan").exists()
+
+        # A persisted Focus descriptor at the expected path must be rejected
+        # before opening it as an exploratory workspace, even with a cached handle.
+        focus = dict(linked.manifest, mode="focus_coder")
+        manager._write_manifest(focus)
+        focus_path = manager._manifest_path("existing")
+        original = focus_path.read_bytes()
+        with pytest.raises(GeCoIntegrationError, match="incompatible mode"):
+            manager.create("existing", **options)
+        assert focus_path.read_bytes() == original
+        assert (linked.path / "project.sqlite3").is_file()
