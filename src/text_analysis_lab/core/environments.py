@@ -654,6 +654,8 @@ class EnvironmentRegistry:
     def __init__(
         self, catalog: ProjectCatalog, *, require_valid_environment: bool = True,
     ) -> None:
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
         self._catalog = catalog
         self._observed_id: str | None = None
         self._opening_id: str | None = None
@@ -911,16 +913,14 @@ class EnvironmentRegistry:
         """
         self.refresh_local()
         selected = self.resolve(environment_id)
-        self.check_local_validity(require_valid_environment=require_valid_environment)
-        if selected is None:
-            return None
-        if not self.is_current_interpreter(selected):
+        if selected is not None and not self.is_current_interpreter(selected):
             raise EnvironmentRegistryError(
                 f"Selected environment {selected!r} is registered but is not "
                 "the current Python interpreter. Cross-interpreter execution "
                 "is not yet available; reopen the project under that environment "
                 "or select the current interpreter."
             )
+        self.check_local_validity(require_valid_environment=require_valid_environment)
         return selected
 
     def resolve(self, environment_id: str | None = None) -> str | None:
