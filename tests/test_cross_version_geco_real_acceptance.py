@@ -357,3 +357,53 @@ print(portable)
             project.translate(TextLength({"text": "words"}), old["source"], environment=old["id"])
         assert snapshot() == before
         assert _geco_schema(copy) == 21
+
+
+def test_historical_child_resumes_its_own_known_checkpoint(historical, tmp_path, monkeypatch):
+    root, cache, old, marker = historical
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(cache))
+    copy = tmp_path / "historical-checkpoint"
+    shutil.copytree(root, copy)
+    script = """
+import sys
+from text_analysis_lab import Project
+from text_analysis_lab.translators import TextLength
+from text_analysis_lab.core import translate as execution
+def fail_after_checkpoint(**kwargs):
+    raise RuntimeError("historical checkpoint interruption")
+with Project.open(sys.argv[1]) as project:
+    assert project.environments.opening_id == sys.argv[2]
+    execution._run_repeated_plan = fail_after_checkpoint
+    try:
+        project.translate(TextLength({"text": "words"}), sys.argv[3], workers=1, batch_size=2)
+    except RuntimeError as exc:
+        assert "historical checkpoint interruption" in str(exc)
+    else:
+        raise AssertionError("Expected interruption after checkpoint registration")
+    operation = project.list_operations()[-1]
+    assert operation["status"] == "failed"
+    assert operation["environment_id"] == sys.argv[2]
+    print(operation["operation_id"])
+"""
+    operation_id = _run([old["child"], "-I", "-c", script, str(copy), old["id"], old["source"]]).strip().splitlines()[-1]
+    with Project.open(copy) as project:
+        origin = project.catalog.get_operation(operation_id)
+        previous = project.catalog.list_execution_attempts(operation_id)
+        assert len(previous) == 1 and previous[0]["outcome"] == "failed"
+        output_edges = project.catalog.operation_outputs(operation_id)
+        result = project.resume_operation(operation_id)["output"]
+        frame = result.query(data_columns=False, metadata_columns=["text_words"],
+                             metadata_mode="local", form="table")
+        assert frame["text_words"].tolist() == [3, 3, 2, 2]
+        after = project.catalog.get_operation(operation_id)
+        for key in ("environment_id", "platform_id", "coordinator_request_id"):
+            assert after[key] == origin[key]
+        attempts = project.catalog.list_execution_attempts(operation_id)
+        assert attempts[0] == previous[0]
+        assert [attempt["outcome"] for attempt in attempts] == ["failed", "complete"]
+        assert all(attempt["environment_id"] == old["id"] for attempt in attempts)
+        assert attempts[-1]["coordinator_request_id"]
+        assert project.catalog.operation_for_attempt_request(
+            attempts[-1]["coordinator_request_id"]
+        )["operation_id"] == operation_id
+        assert project.catalog.operation_outputs(operation_id) == output_edges
