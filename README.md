@@ -25,6 +25,38 @@ platforms = project.platforms.list()
 
 The opening interpreter is the active default for each **open Project instance**. Changing it with `project.environments.set_default(environment_id)` affects subsequent work, not the running notebook interpreter, already-running GeCo sessions, or future reopened Project instances. An explicit `environment=` per call overrides the default for only that call. Local executable paths and cached installations are not stored in portable Project manifests.
 
+### Invalid installed-package metadata
+
+By default, project creation/opening and every artifact-producing operation require
+a valid observation of the Python installation. If an installed distribution has
+missing, unreadable or malformed metadata, TeAL reports the offending metadata
+directory and stops. Repair/reinstall the affected distribution using the active
+interpreter's package manager, recreate the environment, or select a valid
+registered executor where cross-interpreter execution is supported.
+
+If access to a project is necessary before repairing the installation, opt out
+explicitly:
+
+~~~python
+project = Project.open("my-project", require_valid_environment=False)
+# A separate, explicit permission is required for new local scientific work.
+result = project.translate(
+    TextLength({"text": "words"}), documents,
+    require_valid_environment=False,
+)["output"]
+~~~
+
+These permissions apply to each invocation; they are not stored as project policy.
+An invalid local installation has no software fingerprint or registry entry:
+`project.environments.opening_id` and the implicit default may be `None`.
+An explicitly permitted operation records unknown (SQL NULL) software provenance
+but retains its actual execution platform. A valid observation is still recorded
+when available, even if an opt-out is supplied. Existing artifact reads and
+idempotent alias reuse do not create new operations or rewrite provenance.
+The opt-out does not authorize an invalid selected interpreter, or unsafe
+checkpoint recovery with unknown software identity. Installed metadata is not
+a cryptographic verification of every installed package byte.
+
 ### Cross-interpreter execution
 
 Normal local translations preserve the existing execution path. For a distinct, verified registered Python interpreter, TeAL currently supports **built-in TextLength only**, with its documented supported arguments and compatible resume operations. The entire operation is delegated to one secondary TeAL process; its Dask workers use that process's Python interpreter. There is no Python-object pickle transport between environments and no general cross-interpreter translator or Pipeline support.
