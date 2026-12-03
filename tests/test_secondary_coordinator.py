@@ -700,3 +700,147 @@ def test_valid_selected_child_from_degenerate_parent(two_interpreters, tmp_path,
                 require_valid_environment=False,
             )
         assert project.list_operations() == before
+
+
+@pytest.mark.acceptance
+def test_secondary_resume_preserves_historical_null_provenance(
+    two_interpreters, tmp_path, monkeypatch,
+):
+    """Real checkpoint and B execution, with deterministic pre-registry attribution."""
+    from text_analysis_lab.core import secondary_coordinator as coordinator
+    from text_analysis_lab.core import translate as execution
+    from text_analysis_lab.core.errors import OperatorError
+
+    project_path, source_id, executable, a, b, _ = two_interpreters
+    with _open_bound(two_interpreters) as project:
+        def fail_after_checkpoint(**kwargs):
+            raise RuntimeError("historical checkpoint interruption")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(execution, "_run_repeated_plan", fail_after_checkpoint)
+            with pytest.raises(RuntimeError, match="historical checkpoint interruption"):
+                project.translate(
+                    TextLength({"text": "words"}), source_id, workers=1, batch_size=2,
+                )
+        historical = project.list_operations()[-1]
+        opid = historical["operation_id"]
+        assert historical["environment_id"] == a
+        assert historical["status"] == "failed"
+        descriptor_path = project.storage.operation_descriptor_path(opid)
+        descriptor = json.loads(descriptor_path.read_text(encoding="utf-8"))
+        # Preserve the real execution plan, writer and translator checkpoints.
+        # Remove only attribution absent from genuine pre-registry operations.
+        for field in ("environment_id", "platform_id", "coordinator_request_id"):
+            descriptor.pop(field, None)
+        descriptor_path.write_text(json.dumps(descriptor), encoding="utf-8")
+        with project.catalog.con as con:
+            con.execute(
+                "UPDATE operations SET environment_id=NULL, platform_id=NULL, "
+                "coordinator_request_id=NULL WHERE operation_id=?", (opid,),
+            )
+            con.execute(
+                "DELETE FROM operation_execution_attempts WHERE operation_id=?", (opid,),
+            )
+        assert project.execution_attempts(opid) == []
+        original_outputs = project.catalog.operation_outputs(opid)
+        before_count = len(project.list_operations())
+        project.environments.set_default(b)
+
+        captured = {}
+        original_run = coordinator._run
+
+        def record_run(*args, **kwargs):
+            result = original_run(*args, **kwargs)
+            if len(args) >= 3 and args[1] == "--run":
+                captured["request"] = args[2]
+                captured["response"] = result[1]
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinator, "_run", record_run)
+            output = project.resume_operation(opid)["output"]
+        assert output.status == "complete"
+        assert output.query(
+            data_columns=False, metadata_columns=["text_words"],
+            metadata_mode="local", form="table",
+        )["text_words"].tolist() == [2, 3, 1, 2, 1]
+        original = project.get_operation(opid)
+        for field in ("environment_id", "platform_id", "coordinator_request_id"):
+            assert original[field] is None
+            assert json.loads(descriptor_path.read_text(encoding="utf-8")).get(field) is None
+        assert len(project.list_operations()) == before_count
+        assert project.catalog.operation_outputs(opid) == original_outputs
+        attempts = project.execution_attempts(opid)
+        assert len(attempts) == 1
+        attempt = attempts[0]
+        assert attempt["outcome"] == "complete"
+        assert attempt["environment_id"] == b
+        assert attempt["platform_id"] in {p["platform_id"] for p in project.platforms.list()}
+        request_id = captured["request"]["request_id"]
+        response = captured["response"]
+        assert request_id and attempt["coordinator_request_id"] == request_id
+        assert response["operation_id"] == opid
+        assert response["environment_id"] == b
+        assert response["platform_id"] == attempt["platform_id"]
+        assert project.catalog.operation_for_attempt_request(request_id)["operation_id"] == opid
+        assert not project.environments.equivalent_executor_identities(None, b)
+        assert not project.environments.equivalent_executor_identities(b, None)
+        assert not project.environments.equivalent_executor_identities(None, None)
+
+        # A complete historical operation is not sufficient evidence on its
+        # own: the parent's result must match the actual completed request.
+        wrong_request = dict(response, request_id="unrelated-request")
+        with pytest.raises(SecondaryCoordinatorError, match="attempt request correlation"):
+            coordinator._return_artifacts(
+                project, b, wrong_request, "unrelated-request",
+                expected_operation_id=opid, legacy_resume=True,
+            )
+        wrong_outputs = dict(response, output_artifact_ids={"output": source_id})
+        with pytest.raises(SecondaryCoordinatorError, match="output artifact IDs"):
+            coordinator._return_artifacts(
+                project, b, wrong_outputs, request_id,
+                expected_operation_id=opid, legacy_resume=True,
+            )
+        with pytest.raises(SecondaryCoordinatorError, match="incorrect environment provenance"):
+            coordinator._return_artifacts(
+                project, b, response, request_id, expected_operation_id=opid,
+            )
+
+        # Generate a genuinely modern unknown checkpoint, not an artificial
+        # NULL rewrite. It must remain ineligible even with B selected.
+        project.environments.set_default(a)
+        bad_site = tmp_path / "invalid-parent"
+        bad_site.mkdir()
+        (bad_site / "orphan-1.0.dist-info").mkdir()
+        with monkeypatch.context() as patch:
+            patch.syspath_prepend(str(bad_site))
+            # A selected A would correctly refuse drift, so use a fresh
+            # implicitly selected Project session while A is degenerate.
+            with Project.open(project_path, require_valid_environment=False) as invalid:
+                patch.setattr(execution, "_run_repeated_plan", fail_after_checkpoint)
+                with pytest.raises(RuntimeError, match="historical checkpoint interruption"):
+                    invalid.translate(
+                        TextLength({"text": "words"}), source_id,
+                        workers=1, batch_size=2, require_valid_environment=False,
+                    )
+                modern = invalid.list_operations()[-1]
+                modern_id = modern["operation_id"]
+                assert modern["environment_id"] is None
+                assert modern["platform_id"] is not None
+                assert invalid.execution_attempts(modern_id)[0]["environment_id"] is None
+        coordinator._refresh_parent(project)
+        project.environments.set_default(b)
+        before = project.execution_attempts(modern_id)
+        with pytest.raises(OperatorError, match="unknown execution environment"):
+            project.resume_operation(modern_id, require_valid_environment=False)
+        # The same guard holds in an actual child even if the parent facade
+        # is bypassed by sending a validly shaped resume request directly.
+        request = dict(captured["request"], operation_id=modern_id,
+                       request_id="modern-unknown-recovery")
+        exit_code, rejected, stderr = original_run(executable, "--run", request)
+        assert exit_code != 0, stderr
+        assert rejected is not None
+        assert "unknown execution environment" in rejected["error"]
+        coordinator._refresh_parent(project)
+        assert project.execution_attempts(modern_id) == before
+        assert project.get_operation(modern_id)["status"] == "failed"
