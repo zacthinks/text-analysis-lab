@@ -1217,9 +1217,11 @@ class Project:
         if type(require_valid_environment) is not bool:
             raise TypeError("require_valid_environment must be a bool.")
         self.environments.refresh_local()
-        if operation["environment_id"] is None and (
-            operation["platform_id"] is not None
-            or self.catalog.list_execution_attempts(str(operation_id))
+        attempts = self.catalog.list_execution_attempts(str(operation_id))
+        if any(attempt["environment_id"] is None for attempt in attempts) or (
+            operation["environment_id"] is None
+            and operation["platform_id"] is not None
+            and not attempts
         ):
             raise OperatorError(
                 "Cannot resume a checkpoint with unknown execution environment identity."
