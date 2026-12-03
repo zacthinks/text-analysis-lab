@@ -382,23 +382,41 @@ def create_specification(registry: Any, *, python: str | None = None,
         managed._run_command([managed._uv(), "lock", "--directory", work], timeout=1800)
         parsed = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
     specification = normalize_environment(_specification(request, parsed))
-    environment_id = registry.register_portable_specification(specification)
-    return {"environment_id": environment_id, "specification": specification,
-            "readiness": "registered_not_installed", "lock_kind": LOCK_KIND}
+    return {"recipe_id": _recipe_id(specification), "specification": specification,
+            "readiness": "not_installed", "lock_kind": LOCK_KIND}
 
 
-def export_specification(registry: Any, environment_id: str, destination: str | Path) -> Path:
-    spec = registry.get(environment_id)["observation"]
+def _recipe_id(spec: dict[str, Any]) -> str:
+    return "recipe_" + fingerprint_observation(spec)
+
+
+def _recipe(registry: Any, recipe: dict[str, Any] | str) -> dict[str, Any]:
+    # A historical registry selector can retrieve a recipe for reconstruction,
+    # but is never an execution selector. New recipes are passed by value.
+    if isinstance(recipe, str):
+        spec = registry.get(recipe)["observation"]
+    elif isinstance(recipe, dict):
+        spec = recipe.get("specification", recipe)
+    else:
+        raise EnvironmentRegistryError("Expected a portable installation recipe.")
+    spec = normalize_environment(spec)
     _request_for(spec)
+    if isinstance(recipe, dict) and "recipe_id" in recipe and recipe["recipe_id"] != _recipe_id(spec):
+        raise EnvironmentRegistryError("Portable recipe digest was tampered with.")
+    return spec
+
+
+def export_specification(registry: Any, recipe: dict[str, Any] | str, destination: str | Path) -> Path:
+    spec = _recipe(registry, recipe)
     path = Path(destination)
     if path.is_dir():
         raise EnvironmentRegistryError("Specification export destination must be a file.")
-    data = {"environment_id": environment_id, "specification": spec}
+    data = {"recipe_id": _recipe_id(spec), "specification": spec}
     path.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")), encoding="utf-8")
     return path
 
 
-def import_specification(registry: Any, source: str | Path) -> str:
+def import_specification(registry: Any, source: str | Path) -> dict[str, Any]:
     path = Path(source)
     if not path.is_file() or path.stat().st_size > 8_000_000:
         raise EnvironmentRegistryError("Portable specification is missing or too large.")
@@ -406,14 +424,18 @@ def import_specification(registry: Any, source: str | Path) -> str:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise EnvironmentRegistryError("Cannot read portable specification JSON.") from exc
-    if not isinstance(data, dict) or set(data) != {"environment_id", "specification"}:
+    if not isinstance(data, dict) or set(data) not in (
+        {"environment_id", "specification"}, {"recipe_id", "specification"},
+    ):
         raise EnvironmentRegistryError("Unexpected portable specification export schema.")
     spec = normalize_environment(data["specification"])
     _request_for(spec)
-    environment_id = "env_" + fingerprint_observation(spec)
-    if data["environment_id"] != environment_id:
+    expected = _recipe_id(spec)
+    if ("environment_id" in data and data["environment_id"] != "env_" + fingerprint_observation(spec)
+            or "recipe_id" in data and data["recipe_id"] != expected):
         raise EnvironmentRegistryError("Portable specification identity was tampered with.")
-    return registry.register_portable_specification(spec)
+    return {"recipe_id": expected, "specification": spec,
+            "readiness": "not_installed", "lock_kind": LOCK_KIND}
 
 
 def _cache_request(environment_id: str) -> dict[str, Any]:
@@ -463,9 +485,12 @@ def _verify_cached(registry: Any, target: Path, environment_id: str,
     return observed
 
 
-def create_from_specification(registry: Any, environment_id: str) -> dict[str, Any]:
+def create_from_specification(registry: Any, recipe: dict[str, Any] | str) -> dict[str, Any]:
     """Explicitly reconstruct one frozen resolution in the existing user cache."""
-    spec = registry.get(environment_id)["observation"]
+    spec = _recipe(registry, recipe)
+    # Preserve old physical cache keys as a local compatibility encoding.
+    # This digest is never returned as or registered as an executor.
+    environment_id = "env_" + fingerprint_observation(spec)
     request = _request_for(spec)
     if request["teal_commit"] != managed._local_source_commit():
         raise managed.ManagedEnvironmentError("R1 requires the current immutable TeAL source commit.")
@@ -506,38 +531,59 @@ def create_from_specification(registry: Any, environment_id: str) -> dict[str, A
             except BaseException:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
-        observed_id = registry._catalog.register_environment(
-            fingerprint=fingerprint_observation(observed),
-            schema_version=observed["schema_version"],
-            observation_json=_canonical_json(observed),
+        # Keep the validated recipe next to the local installation, allowing
+        # discovery by observed fingerprint after reopening any project.
+        recipe_file = target / "recipe.json"
+        pending = target / "recipe.json.pending"
+        pending.write_text(_canonical_json(spec), encoding="utf-8")
+        pending.replace(recipe_file)
+        observed_id = registry.register_observed(observed)
+        registry._catalog.register_environment_source(
+            observed_id, LOCK_KIND, fingerprint_observation(spec), None,
         )
-        registry._catalog.record_environment_realization(observed_id, environment_id)
-        registry.bind_interpreter(environment_id, managed._interpreter(target))
-        return {"environment_id": environment_id, "observed_environment_id": observed_id,
+        registry.bind_interpreter(observed_id, managed._interpreter(target))
+        return {"environment_id": observed_id, "recipe_id": _recipe_id(spec),
                 "readiness": "verified_local", "verification_level":
                 "uv_frozen_sync_and_installed_metadata" if not reused else "lock_and_metadata_reverified",
                 "reused": reused, "gpu": {"status": "cpu_only"},
-                "portability": "portable_resolution; not binary-identical across platforms"}
+                "portability": "installation recipe; not binary-identical across platforms"}
 
 
 def find_cached_portable_interpreter(registry: Any, environment_id: str) -> Path | None:
-    """Reopen a registered portable identity without installing or saving paths."""
-    spec = registry.get(environment_id)["observation"]
-    _request_for(spec)
-    target = _cache_target(environment_id)
-    if not target.exists():
+    """Rediscover a verified installation by its actual observed fingerprint."""
+    root = managed._cache_root()
+    if not root.is_dir():
         return None
-    with managed._request_lock(target.parent / "locks" / (target.name + ".lock")):
-        observed = _verify_cached(registry, target, environment_id, spec)
-        # A valid user-wide cache can be reused after importing the same
-        # portable specification into a *different* Project. Reconstruct its
-        # observed-to-portable evidence in this Project's catalog as well,
-        # otherwise R1 sees the child observed ID but cannot adopt the
-        # portable alias. Neither ID nor frozen lock is mutated.
-        observed_id = registry._catalog.register_environment(
-            fingerprint=fingerprint_observation(observed),
-            schema_version=observed["schema_version"],
-            observation_json=_canonical_json(observed),
-        )
-        registry._catalog.record_environment_realization(observed_id, environment_id)
-    return managed._interpreter(target)
+    first_failure = None
+    for target in sorted(root.iterdir(), key=lambda entry: entry.name):
+        if target.is_symlink() or not target.is_dir():
+            continue
+        try:
+            marker = json.loads((target / "portable.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(marker, dict) or marker.get("observed_fingerprint") != environment_id[4:]:
+            continue
+        try:
+            recipe_key = marker["environment_id"]
+            if not isinstance(recipe_key, str) or _cache_target(recipe_key) != target:
+                raise managed.ManagedEnvironmentError("Portable cache request key differs.")
+            with managed._request_lock(root / "locks" / (target.name + ".lock")):
+                recipe_file = target / "recipe.json"
+                if recipe_file.is_file():
+                    spec = normalize_environment(json.loads(recipe_file.read_text(encoding="utf-8")))
+                else:
+                    # Released installations retained the recipe in the project.
+                    spec = _recipe(registry, recipe_key)
+                if recipe_key != "env_" + fingerprint_observation(spec):
+                    raise managed.ManagedEnvironmentError("Portable cache recipe digest differs.")
+                observed = _verify_cached(registry, target, recipe_key, spec)
+                registry.verify_observed_executor(
+                    environment_id, observed, "env_" + fingerprint_observation(observed),
+                )
+                return managed._interpreter(target)
+        except (OSError, ValueError, KeyError, EnvironmentRegistryError) as exc:
+            first_failure = exc
+    if first_failure is not None:
+        raise managed.ManagedEnvironmentError("Previously published portable installation failed re-verification.") from first_failure
+    return None

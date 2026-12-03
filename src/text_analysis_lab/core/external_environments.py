@@ -26,6 +26,8 @@ from text_analysis_lab.core.environments import (
     _canonical_json,
     fingerprint_observation,
     normalize_environment,
+    normalize_observed,
+    register_observed,
 )
 
 _MAX_SPEC_BYTES = 8_000_000
@@ -214,7 +216,7 @@ def _probe(executable: Path, python: str | None) -> dict[str, Any]:
         [str(executable), "-I", "-c", _OBSERVATION_PROBE], timeout=120,
     )
     try:
-        observed = normalize_environment(json.loads(output.splitlines()[-1]))
+        observed = normalize_observed(json.loads(output.splitlines()[-1]))
     except (ValueError, IndexError, KeyError, TypeError) as exc:
         raise managed.ManagedEnvironmentError("Cannot verify installed dependency inventory.") from exc
     if observed["kind"] != "observed_unlocked" or (python is not None and observed["python"]["version"] != python):
@@ -317,11 +319,7 @@ def create_from_file(
             except BaseException:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
-        environment_id = registry._catalog.register_environment(
-            fingerprint=fingerprint_observation(observed),
-            schema_version=OBSERVATION_SCHEMA_VERSION,
-            observation_json=_canonical_json(observed),
-        )
+        environment_id = register_observed(registry._catalog, observed)
         registry._catalog.register_environment_source(
             environment_id, request["kind"], request["specification_sha256"],
             request["metadata_sha256"],

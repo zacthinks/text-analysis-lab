@@ -133,28 +133,10 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
     if payload["kind"] != "probe":
         raise SecondaryCoordinatorError("Child returned an unexpected probe response.")
 
-    # Do not trust the logical identity claimed by a child: reconstruct its
-    # installed metadata fingerprint and validate against the selected record.
-    actual = normalize_environment(payload["observation"])
-    if actual["kind"] != "observed_unlocked":
-        raise SecondaryCoordinatorError("Child must probe its actual installed software.")
-    actual_id = "env_" + fingerprint_observation(actual)
-    if payload["environment_id"] != actual_id:
-        raise EnvironmentRegistryError("Child's claimed environment identity disagrees with its software inventory.")
+    actual = project.environments.verify_observed_executor(
+        selected, payload["observation"], payload["environment_id"],
+    )
     target = project.environments.get(selected)["observation"]
-    if target["kind"] == "observed_unlocked":
-        if actual_id != selected:
-            raise EnvironmentRegistryError(
-                "Installed packages or Python changed in bound secondary interpreter."
-            )
-    elif target["kind"] == "portable_locked":
-        if not project.environments._matches_portable(selected, actual):
-            raise EnvironmentRegistryError(
-                "Child's installed packages, Python or immutable TeAL source do not "
-                "match a declared portable lock realization."
-            )
-    else:
-        raise SecondaryCoordinatorError("Unsupported secondary environment kind.")
 
     # The parent can be degenerate for reasons unrelated to TeAL. Keep the
     # existing same-version/pilot protocol gate without requiring a parent row.
@@ -654,16 +636,10 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
 
     with Project.open(message["project_path"]) as project:
         selected = message["environment_id"]
-        specification = project.environments.get(selected)["observation"]
         observed = normalize_environment(observe_environment())
-        if specification["kind"] == "portable_locked":
-            # Revalidate in the actual child process and explicitly associate
-            # its observed inventory with the portable identity before writing.
-            project.environments.verify_current_portable(selected)
-        elif "env_" + fingerprint_observation(observed) != selected:
-            raise EnvironmentRegistryError(
-                "Child's installed software differs from the selected observed environment."
-            )
+        project.environments.verify_observed_executor(
+            selected, observed, "env_" + fingerprint_observation(observed),
+        )
         if not project.environments.is_current_interpreter(selected):
             raise EnvironmentRegistryError(
                 "Child's verified opening environment does not match requested environment."

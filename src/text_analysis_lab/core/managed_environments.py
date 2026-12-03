@@ -24,6 +24,8 @@ from text_analysis_lab.core.environments import (
     EnvironmentRegistryError,
     fingerprint_observation,
     normalize_environment,
+    normalize_observed,
+    register_observed,
 )
 from text_analysis_lab.core.secondary_coordinator import (
     PROTOCOL_VERSION,
@@ -273,7 +275,7 @@ def _probe(executable: Path, request: dict[str, Any]) -> dict[str, Any]:
         raise ManagedEnvironmentError("Managed TeAL has an incompatible R1 protocol.")
     if payload.get("pilot_code_sha256") != _pilot_code_digest():
         raise ManagedEnvironmentError("Managed TeAL source differs from the parent R1 implementation.")
-    observed = normalize_environment(payload["observation"])
+    observed = normalize_observed(payload["observation"])
     if observed["kind"] != "observed_unlocked":
         raise ManagedEnvironmentError("Managed TeAL did not report installed software.")
     if payload.get("environment_id") != "env_" + fingerprint_observation(observed):
@@ -601,12 +603,7 @@ def create(
                 raise
         assert verified is not None
         observed, gpu_state = verified
-        fingerprint = fingerprint_observation(observed)
-        environment_id = registry._catalog.register_environment(
-            fingerprint=fingerprint,
-            schema_version=observed["schema_version"],
-            observation_json=json.dumps(observed, sort_keys=True, separators=(",", ":")),
-        )
+        environment_id = register_observed(registry._catalog, observed)
         registry.bind_interpreter(environment_id, _interpreter(target))
         return {
             "environment_id": environment_id,
