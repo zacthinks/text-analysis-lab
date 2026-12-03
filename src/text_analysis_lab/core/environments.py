@@ -733,18 +733,24 @@ class EnvironmentRegistry:
         Omit environment to observe the actual opening interpreter afresh,
         independently of the selected execution default. An explicit name or
         ID exports its historical installed observation without executing it.
-        A verified retained external lock is preferred to generated resolution.
+        Retained lock evidence is preferred to generated resolution. Historical
+        export uses recorded source digests, not a live interpreter.
         Direct sources whose URLs were deliberately omitted from provenance
         require explicit safe source references.
         """
         from text_analysis_lab.core import environment_interchange, external_environments
 
+        row = None
         if environment is None:
             observed = normalize_observed(observe_environment())
         else:
-            observed = normalize_observed(self._select_observed(environment)["observation"])
+            row = self._select_observed(environment)
+            observed = normalize_observed(row["observation"])
         if format == "uv.lock" and sources is None:
-            retained = external_environments.export_cached_lock(observed, destination)
+            if row is None:
+                retained = external_environments.export_cached_lock(observed, destination)
+            else:
+                retained = external_environments.export_recorded_lock(self, row, destination)
             if retained is not None:
                 return retained
         return environment_interchange.export_observation(
