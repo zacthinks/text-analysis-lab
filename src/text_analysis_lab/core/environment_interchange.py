@@ -433,6 +433,15 @@ def verify_installed_companion(observed: Mapping[str, Any], companion: Mapping[s
                     raise EnvironmentExportError(f"Installed archive SHA256 differs for {name}.")
             elif row.get("direct_install") or row.get("local_install") or row.get("editable"):
                 raise EnvironmentExportError(f"Installed source differs from index pin for {name}.")
+    if (companion["relationship"] == "generated_from_observation"
+            and companion["format"] in {"requirements", "pip-freeze"}):
+        expected = {pin["name"] for pin in companion["packages"]}
+        if extra := inventory.keys() - expected:
+            raise EnvironmentExportError(
+                "Installed inventory includes packages outside the exported snapshot: "
+                + ", ".join(sorted(extra))
+                + ". Use an applicable conditional uv.lock or explicitly create a new recipe."
+            )
 
 
 def _inventory(observed: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:

@@ -749,10 +749,22 @@ class EnvironmentRegistry:
         if format == "uv.lock" and sources is None:
             if row is None:
                 retained = external_environments.export_cached_lock(observed, destination)
-            else:
+                if retained is not None:
+                    return retained
+                # Current software can have retained recipe evidence even
+                # when the live external cache has no applicable lock.
+                # Use the fresh observation, not the opening/default selector.
+                observed_id = "env_" + fingerprint_observation(observed)
+                try:
+                    row = self._select_observed(observed_id)
+                except EnvironmentNotFoundError:
+                    pass
+                else:
+                    self.verify_observed_executor(observed_id, observed, observed_id)
+            if row is not None:
                 retained = external_environments.export_recorded_lock(self, row, destination)
-            if retained is not None:
-                return retained
+                if retained is not None:
+                    return retained
         return environment_interchange.export_observation(
             observed, destination, format=format, sources=sources,
         )

@@ -769,3 +769,38 @@ def test_retained_export_tries_other_exact_candidates(project, tmp_path, fake_ex
     observed = project.environments.get(result["environment_id"])["observation"]
     exported = external_environments.export_cached_lock(observed, tmp_path / "alternate")
     assert exported.read_bytes() == candidates[1].read_bytes()
+
+
+@pytest.mark.parametrize("format", ["requirements", "pip-freeze"])
+def test_snapshot_extra_package_rolls_back_before_registration(
+    project, tmp_path, fake_external, monkeypatch, format,
+):
+    from text_analysis_lab.core import environment_interchange as interchange
+
+    original = _observation("9", teal=False)
+    source = interchange.export_observation(original, tmp_path / "snapshot", format=format)
+    extra = _observation("9", teal=False)
+    extra["distributions"].append({"name": "transitive", "version": "2"})
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: extra)
+    before = project.environments.list()
+    root, _ = fake_external
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="outside the exported snapshot: transitive"):
+        project.environments.create_from_file(source, name="Snapshot")
+    assert project.environments.list() == before
+    assert not list(root.glob("*/external.json"))
+    assert not list(root.glob("*/source"))
+    assert project.environments._interpreter_bindings == {}
+
+    # Ordinary unaccompanied requirements remain a recipe, not a full snapshot.
+    ordinary = tmp_path / "ordinary.txt"
+    ordinary.write_bytes(b"example==9\n")
+    result = project.environments.create_from_file(ordinary, python="3.11.15")
+    row = project.environments.get(result["environment_id"])
+    assert row["observation"] == environments.normalize_observed(extra)
+    assert len(project.environments.list()) == len(before) + 1
+
+    # The exact exported set succeeds and receives its own observed identity.
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: original)
+    exact = project.environments.create_from_file(source, name="Snapshot")
+    assert exact["environment_id"] != result["environment_id"]
+    assert project.environments.get("Snapshot")["observation"] == environments.normalize_observed(original)

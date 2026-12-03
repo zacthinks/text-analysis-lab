@@ -278,3 +278,37 @@ def test_real_interchange_transfer(tmp_path, monkeypatch):
             assert imported["python"] == origin["python"]
             assert {d["name"] for d in row["observation"]["distributions"]} == {"packaging", "colorama"}
             assert imported["environment_id"] != origin["environment_id"]
+
+
+@pytest.mark.parametrize("format", ["requirements", "pip-freeze"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_generated_snapshot_rejects_unpinned_names(tmp_path, format, empty):
+    original = observation(*([] if empty else [{"name": "example", "version": "1"}]))
+    path = interchange.export_observation(original, tmp_path / "snapshot", format=format)
+    companion = interchange.parse_companion(
+        (path.parent / "environment.json").read_bytes(), path.read_bytes(), is_lock=False,
+    )
+    interchange.verify_installed_companion(original, companion)
+    # Duplicate same-version metadata remains part of the observed inventory;
+    # a name-set check must not change B's observation normalization.
+    if not empty:
+        duplicate = observation(*original["distributions"], {"name": "example", "version": "1"})
+        interchange.verify_installed_companion(duplicate, companion)
+    extra = observation(*original["distributions"], {"name": "transitive", "version": "2"})
+    with pytest.raises(interchange.EnvironmentExportError, match="outside the exported snapshot: transitive"):
+        interchange.verify_installed_companion(extra, companion)
+
+
+def test_generated_uv_companion_allows_conditional_additions():
+    original = observation({"name": "example", "version": "1"})
+    companion = {
+        **interchange.observation_recipe(original),
+        "relationship": "generated_from_observation", "format": "uv.lock",
+    }
+    installed = observation(*original["distributions"], {"name": "conditional", "version": "2"})
+    interchange.verify_installed_companion(installed, companion)
+    # The existing strict frozen graph check, not the companion alone,
+    # determines whether that extra package is actually applicable.
+    interchange.verify_requirements_pins(
+        installed, b"example==1\nconditional==2\n", strict_lock=True,
+    )
