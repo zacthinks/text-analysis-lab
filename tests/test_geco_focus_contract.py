@@ -125,6 +125,8 @@ class FakeProject:
         self.created_frame = None
         self.catalog = SimpleNamespace(validate_artifact_alias=lambda alias: None)
         self.environments = SimpleNamespace(
+            resolve=lambda selector: "env_test_local" if selector is None else selector,
+            is_current_interpreter=lambda selected: selected == "env_test_local",
             refresh_local=lambda: None,
             check_local_validity=lambda **kwargs: None,
         )
