@@ -154,10 +154,7 @@ def test_linked_export_and_ordered_committee_project_replay(tmp_path):
                                         alias=f"replayed_{export.name}")["output"]
             assert output.primary_key == ["id"]
             expected = export.transform_texts(TEXTS, device="cpu")
-            observed = output.query(key_columns=False, data_columns=True,
-                                    metadata_columns=False, metadata_mode="none", form="native")
-            # Query native matrix packets use the standard matrix key.
-            matrix = observed["matrix"] if isinstance(observed, dict) else observed
+            matrix = output.get_matrix()
             np.testing.assert_allclose(matrix.toarray() if sparse.issparse(matrix) else matrix,
                                        expected.toarray() if sparse.issparse(expected) else expected)
 
@@ -193,7 +190,11 @@ def test_external_pipeline_reconstruction_and_rejection(tmp_path):
             _translator(unsupported)
         invalid = replace(export, external_ref={"artifact_id": matrix.artifact_id})
         with pytest.raises(OperatorError, match="reference"):
-            _translator(invalid).prepare_for_translation(project=project, sources={})
+            linked.coder.export_geometry = lambda name: invalid
+            linked.export_geometry("external")
+        with teal.Project.create(tmp_path / "other", name="geometry") as other:
+            with pytest.raises(OperatorError, match="original TeAL project"):
+                restored.prepare_for_translation(project=other, sources={})
 
 
 def test_old_geco_has_actionable_error():
