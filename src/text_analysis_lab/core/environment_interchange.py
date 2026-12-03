@@ -16,7 +16,7 @@ import shutil
 import tempfile
 import tomllib
 from typing import Any, Mapping
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
@@ -39,8 +39,9 @@ def _safe_https(url: str) -> str:
                 or parsed.password is not None or parsed.query or parsed.fragment
                 or parsed.port is not None or "." not in host
                 or host.endswith((".local", ".internal", ".localhost", ".lan"))
-                or not re.fullmatch(r"https://[A-Za-z0-9.\-]+/[A-Za-z0-9._/\-]+", url)
-                or any(part in {".", ".."} for part in parsed.path.split("/"))):
+                or not re.fullmatch(r"https://[A-Za-z0-9.\-]+/[A-Za-z0-9._/+~%\-]*", url)
+                or "\\" in unquote(parsed.path)
+                or any(part in {".", ".."} for part in unquote(parsed.path).split("/"))):
             raise ValueError
         try:
             address = ipaddress.ip_address(host)
@@ -309,7 +310,10 @@ def validate_lock_sources(raw: bytes) -> dict[str, Any]:
             git = source["git"]
             if not isinstance(git, str):
                 raise EnvironmentExportError("Invalid Git lock source.")
-            parsed = urlsplit(git)
+            try:
+                parsed = urlsplit(git)
+            except ValueError as exc:
+                raise EnvironmentExportError("Invalid Git lock source.") from exc
             if not re.fullmatch(r"[a-fA-F0-9]{40}", parsed.fragment):
                 raise EnvironmentExportError("Git lock sources require a full immutable commit.")
     # Check URLs anywhere in the document, including wheel/sdist links and
@@ -322,11 +326,14 @@ def validate_lock_sources(raw: bytes) -> dict[str, Any]:
             for item in value:
                 visit(item)
         elif isinstance(value, str):
-            if value.startswith(("file:", "git+file:", "/", "\\\\")) or re.match(r"^[A-Za-z]:[\\\\/]", value):
+            if value.startswith(("file:", "git+file:", "/", "\\")) or re.match(r"^[A-Za-z]:[\\\\/]", value):
                 raise EnvironmentExportError("uv.lock contains a local path.")
             if "://" in value:
                 url = value.removeprefix("git+")
-                parsed = urlsplit(url)
+                try:
+                    parsed = urlsplit(url)
+                except ValueError as exc:
+                    raise EnvironmentExportError("Invalid lock source URL.") from exc
                 _safe_https(parsed._replace(query="", fragment="").geturl())
                 if parsed.query:
                     query = parse_qs(parsed.query, keep_blank_values=True)
@@ -495,3 +502,39 @@ def export_retained_lock(
         shutil.rmtree(destination, ignore_errors=True)
         raise
     return destination / "uv.lock"
+
+
+def verify_lock_inventory(observed: Mapping[str, Any], raw: bytes) -> None:
+    """Check each installed package against frozen lock candidates.
+
+    uv frozen sync selects the applicable dependency graph and wheel hashes.
+    We independently reject installed versions and immutable sources absent
+    from the lock, without requiring packages for other platforms.
+    """
+    lock = validate_lock_sources(raw)
+    candidates: dict[str, list[dict[str, Any]]] = {}
+    for row in lock["package"]:
+        if row["source"] in ({"virtual": "."}, {"editable": "."}):
+            continue
+        candidates.setdefault(_name(row["name"]), []).append(row)
+    for name, installed in _inventory(observed).items():
+        def matches(row: dict[str, Any]) -> bool:
+            if row["version"] != installed["version"]:
+                return False
+            source = row["source"]
+            if "registry" in source:
+                return not any(installed.get(key) for key in ("direct_install", "editable", "local_install"))
+            if "git" in source:
+                return (installed.get("vcs") == "git"
+                        and installed.get("vcs_commit") == urlsplit(source["git"]).fragment.lower())
+            if "url" in source:
+                digest = installed.get("archive_sha256")
+                return bool(digest and any(
+                    artifact.get("hash") == "sha256:" + digest
+                    for artifact in [row.get("sdist", {}), *row.get("wheels", [])]
+                ))
+            return False
+        if not any(matches(row) for row in candidates.get(name, [])):
+            raise EnvironmentExportError(
+                f"Installed package {name} has a version or source absent from uv.lock."
+            )
