@@ -65,6 +65,7 @@ def feature_matrix(
     alias_plan = prepare_alias_plan(project, (label,), alias, overwrite=overwrite)
     if alias_plan is not None and alias_plan.reuse:
         return reused_outputs(project, alias_plan)
+    project.environments.refresh_local()
     project.environments.check_local_validity(
         require_valid_environment=require_valid_environment,
     )
