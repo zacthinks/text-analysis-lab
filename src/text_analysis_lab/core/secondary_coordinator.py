@@ -120,7 +120,9 @@ def _probe_payload() -> dict[str, Any]:
     }
 
 
-def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> bool:
+def _check_probe(
+    project: Project, selected: str, payload: dict[str, Any], *, operation: str = "translate",
+) -> bool:
     expected = {
             "protocol_version", "kind", "environment_id", "observation",
             "pilot_code_sha256", "teal_version",
@@ -155,7 +157,7 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> bo
     ):
         raise SecondaryCoordinatorError("Secondary interpreter has incompatible Python version.")
     try:
-        return check_contract(payload, actual)
+        return check_contract(payload, actual, operation=operation)
     except ChildCompatibilityError as exc:
         raise SecondaryCoordinatorError(str(exc)) from exc
 
@@ -177,6 +179,7 @@ def _run(
     managed = (
         (cache_root / "managed.json").is_file()
         or (cache_root / "external.json").is_file()
+        or (cache_root / "portable.json").is_file()
     )
     isolated = isolated or managed
     args = [str(executable)]
@@ -188,7 +191,7 @@ def _run(
             args, input=None if data is None else _json(data), text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
             env=(
-                {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
                 if isolated else None
             ),
             check=False,
@@ -208,6 +211,7 @@ def _run(
 def _verified_executable(
     project: Project, selected: str, *, isolated: bool = False,
     resume: bool = False, probe_evidence: dict[str, Any] | None = None,
+    operation: str = "translate",
 ) -> Path:
     executable = project.environments.bound_interpreter(selected)
     exit_code, payload, stderr = _run(
@@ -218,7 +222,7 @@ def _verified_executable(
             f"Bound Python interpreter could not import or probe compatible TeAL "
             f"(exit={exit_code}): {stderr}"
         )
-    legacy = _check_probe(project, selected, payload)
+    legacy = _check_probe(project, selected, payload, operation="resume" if resume else operation)
     try:
         verify_persistence(project, selected, legacy=legacy, resume=resume)
     except ChildCompatibilityError as exc:
