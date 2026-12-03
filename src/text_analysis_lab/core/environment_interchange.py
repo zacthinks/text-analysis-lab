@@ -16,8 +16,9 @@ import shutil
 import tempfile
 import tomllib
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
@@ -186,14 +187,16 @@ def _verify_generated_lock(raw: bytes, recipe: Mapping[str, Any]) -> None:
         if name not in expected:
             continue  # May include platform-conditional dependencies.
         pin = expected[name]
-        if row.get("version") != pin["version"]:
+        if _version(row.get("version")) != pin["version"]:
             raise EnvironmentExportError(f"Resolved version for {name} differs from observed pin.")
         source = row.get("source", {})
         requirement = pin["requirement"]
         if " @ git+" in requirement:
             commit = requirement.rsplit("@", 1)[1]
             git = source.get("git", "")
-            if not isinstance(git, str) or not git.endswith("#" + commit):
+            if (not isinstance(git, str) or not git.endswith("#" + commit)
+                    or urlsplit(git)._replace(query="", fragment="").geturl()
+                    != requirement.split("git+", 1)[1].rsplit("@", 1)[0]):
                 raise EnvironmentExportError(f"Resolved Git commit for {name} differs from observed pin.")
         elif " @ " in requirement:
             url, digest = requirement.split(" @ ", 1)[1].split("#sha256=", 1)
@@ -215,8 +218,8 @@ def export_observation(
 ) -> Path:
     """Write a new recipe directory and return its dependency file.
 
-    The companion metadata is advisory until import verifies actual installed
-    distributions. A generated universal lock is not the original lock, and
+    The companion metadata supplies reconstruction constraints; import verifies
+    actual installed distributions. A generated universal lock is not the original lock, and
     not a guarantee of equivalent installations on every platform.
     """
     if format not in {"uv.lock", "requirements", "pip-freeze"}:
@@ -239,7 +242,7 @@ def export_observation(
             try:
                 managed._run_command([
                     managed._uv(), "lock", "--directory", str(staging),
-                    "--python", python_request,
+                    "--python", python_request, "--no-config",
                 ])
             except managed.ManagedEnvironmentError as exc:
                 raise EnvironmentExportError(
@@ -248,6 +251,7 @@ def export_observation(
                     "No pins were relaxed."
                 ) from exc
             _verify_generated_lock(file.read_bytes(), recipe)
+            validate_lock_sources(file.read_bytes())
         else:
             file.write_text(requirements_text(recipe), encoding="utf-8")
         companion = {
@@ -276,3 +280,218 @@ def export_observation(
             shutil.rmtree(destination, ignore_errors=True)
             raise
     return destination / filename
+
+
+def validate_lock_sources(raw: bytes) -> dict[str, Any]:
+    """Reject lock references that cannot safely travel with a single file.
+
+    This is a conservative export/import boundary, not a general uv parser.
+    Public HTTPS references may still need authorization on the recipient host.
+    """
+    try:
+        lock = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError) as exc:
+        raise EnvironmentExportError("Invalid uv.lock TOML.") from exc
+    packages = lock.get("package")
+    if not isinstance(packages, list):
+        raise EnvironmentExportError("uv.lock has no package table.")
+    for row in packages:
+        if not isinstance(row, dict) or not isinstance(row.get("source"), dict):
+            raise EnvironmentExportError("uv.lock has an invalid package source.")
+        source = row["source"]
+        if source in ({"virtual": "."}, {"editable": "."}):
+            continue  # The installer intentionally skips this project.
+        if len(source) != 1 or next(iter(source)) not in {"registry", "git", "url"}:
+            raise EnvironmentExportError(
+                "uv.lock references a local or unsupported source; provide a self-contained lock."
+            )
+        if "git" in source:
+            git = source["git"]
+            if not isinstance(git, str):
+                raise EnvironmentExportError("Invalid Git lock source.")
+            parsed = urlsplit(git)
+            if not re.fullmatch(r"[a-fA-F0-9]{40}", parsed.fragment):
+                raise EnvironmentExportError("Git lock sources require a full immutable commit.")
+    # Check URLs anywhere in the document, including wheel/sdist links and
+    # requires-dist metadata. Never copy credentials or signed URLs.
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+        elif isinstance(value, str):
+            if value.startswith(("file:", "git+file:", "/", "\\\\")) or re.match(r"^[A-Za-z]:[\\\\/]", value):
+                raise EnvironmentExportError("uv.lock contains a local path.")
+            if "://" in value:
+                url = value.removeprefix("git+")
+                parsed = urlsplit(url)
+                _safe_https(parsed._replace(query="", fragment="").geturl())
+                if parsed.query:
+                    query = parse_qs(parsed.query, keep_blank_values=True)
+                    if (set(query) != {"rev"} or len(query["rev"]) != 1
+                            or not re.fullmatch(r"[a-fA-F0-9]{40}", query["rev"][0])):
+                        raise EnvironmentExportError("uv.lock contains an unsupported URL query.")
+                if parsed.fragment and not re.fullmatch(
+                    r"(?:[a-fA-F0-9]{40}|sha256=[a-fA-F0-9]{64})", parsed.fragment
+                ):
+                    raise EnvironmentExportError("uv.lock contains an unsupported URL fragment.")
+    visit(lock)
+    return lock
+
+
+def _validated_python(value: Any) -> dict[str, str]:
+    if (not isinstance(value, dict) or set(value) != {"implementation", "version"}
+            or value["implementation"] not in {"cpython", "pypy"}
+            or not isinstance(value["version"], str)
+            or not re.fullmatch(r"\d+\.\d+\.\d+", value["version"])):
+        raise EnvironmentExportError("Companion metadata requires exact Python patch and implementation.")
+    return value
+
+
+def parse_companion(raw: bytes, dependency_bytes: bytes, *, is_lock: bool) -> dict[str, Any]:
+    """Validate the recipe checksum and all executable reconstruction constraints."""
+    try:
+        companion = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise EnvironmentExportError("Invalid environment.json companion metadata.") from exc
+    if (not isinstance(companion, dict) or companion.get("schema") != 1
+            or companion.get("relationship") not in {"generated_from_observation", "retained_original_lock"}
+            or companion.get("format") not in ({"uv.lock"} if is_lock else {"requirements", "pip-freeze"})
+            or companion.get("sha256") != hashlib.sha256(dependency_bytes).hexdigest()):
+        raise EnvironmentExportError("Companion metadata does not match the dependency file (format or checksum).")
+    _validated_python(companion.get("python"))
+    packages = companion.get("packages")
+    if not isinstance(packages, list):
+        raise EnvironmentExportError("Companion metadata has no package records.")
+    if companion["relationship"] == "retained_original_lock":
+        if not is_lock or packages:
+            raise EnvironmentExportError("Retained lock companions cannot impose observation-wide pins.")
+        validate_lock_sources(dependency_bytes)
+        return companion
+    seen = set()
+    for row in packages:
+        if not isinstance(row, dict) or set(row) != {"name", "version", "requirement"}:
+            raise EnvironmentExportError("Invalid companion package record.")
+        name, version = _name(row["name"]), _version(row["version"])
+        if name != row["name"] or name in seen:
+            raise EnvironmentExportError("Duplicate or noncanonical companion package name.")
+        seen.add(name)
+        requirement = row["requirement"]
+        if not isinstance(requirement, str):
+            raise EnvironmentExportError("Invalid companion requirement.")
+        if requirement == f"{name}=={version}":
+            continue
+        git = re.fullmatch(rf"{re.escape(name)} @ git\+(.+)@([a-f0-9]{{40}})", requirement)
+        archive = re.fullmatch(rf"{re.escape(name)} @ (.+)#sha256=([a-f0-9]{{64}})", requirement)
+        if not git and not archive:
+            raise EnvironmentExportError(f"Invalid immutable companion source for {name}.")
+        _safe_https((git or archive).group(1))
+    if is_lock:
+        validate_lock_sources(dependency_bytes)
+        _verify_generated_lock(dependency_bytes, companion)
+    elif requirements_text(companion).encode("utf-8") != dependency_bytes:
+        raise EnvironmentExportError("Companion pins do not match requirements file contents.")
+    return companion
+
+
+def verify_installed_companion(observed: Mapping[str, Any], companion: Mapping[str, Any]) -> None:
+    """Require exact Python and pins, never assign identity from the recipe."""
+    if observed["python"] != companion["python"]:
+        raise EnvironmentExportError("Installed Python implementation or patch differs from companion metadata.")
+    inventory = _inventory(observed)
+    for pin in companion["packages"]:
+        name = pin["name"]
+        row = inventory.get(name)
+        if row is None or row["version"] != pin["version"]:
+            raise EnvironmentExportError(f"Installed package {name} does not match the exact exported version {pin['version']}.")
+        requirement = pin["requirement"]
+        if " @ git+" in requirement:
+            if row.get("vcs") != "git" or row.get("vcs_commit") != requirement.rsplit("@", 1)[1]:
+                raise EnvironmentExportError(f"Installed Git commit differs for {name}.")
+        elif " @ " in requirement:
+            if row.get("archive_sha256") != requirement.rsplit("#sha256=", 1)[1]:
+                raise EnvironmentExportError(f"Installed archive SHA256 differs for {name}.")
+        elif row.get("direct_install") or row.get("local_install") or row.get("editable"):
+            raise EnvironmentExportError(f"Installed source differs from index pin for {name}.")
+
+
+def _inventory(observed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    result = {}
+    for row in observed["distributions"]:
+        name = _name(row["name"])
+        if name in result:
+            raise EnvironmentExportError(f"Duplicate installed distribution: {name}.")
+        result[name] = row
+    return result
+
+
+def verify_requirements_pins(observed: Mapping[str, Any], raw: bytes) -> None:
+    """Check simple active exact pins in addition to uv's dependency validation.
+
+    uv remains authoritative for general requirement syntax, hashes, indexes
+    and resolution. In particular, PEP 440 == can otherwise accept local
+    builds with different versions from the requested exact pin.
+    """
+    inventory = _inventory(observed)
+    python = observed["python"]
+    markers = {
+        "python_full_version": python["version"],
+        "python_version": ".".join(python["version"].split(".")[:2]),
+        "implementation_name": python["implementation"],
+        "platform_python_implementation": {"cpython": "CPython", "pypy": "PyPy"}.get(python["implementation"], python["implementation"]),
+    }
+    for line in raw.decode("utf-8-sig").replace("\\\n", " ").splitlines():
+        line = re.split(r"\s+(?:#|--hash(?:=|\s))", line, maxsplit=1)[0].strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        try:
+            req = Requirement(line)
+        except InvalidRequirement:
+            continue  # uv parsed the actual input and completed installation.
+        if req.marker and not req.marker.evaluate(environment=markers):
+            continue
+        row = inventory.get(canonicalize_name(req.name))
+        if row is None:
+            raise EnvironmentExportError(f"Installed inventory omitted required package {req.name}.")
+        for spec in req.specifier:
+            if spec.operator in {"==", "==="} and "*" not in spec.version:
+                if row["version"] != spec.version:
+                    raise EnvironmentExportError(f"Installed package {req.name} differs from exact pin {spec.version}.")
+        if req.url and req.url.startswith("git+") and re.search(r"@[a-fA-F0-9]{40}$", req.url):
+            if row.get("vcs") != "git" or row.get("vcs_commit") != req.url.rsplit("@", 1)[1].lower():
+                raise EnvironmentExportError(f"Installed Git commit differs for {req.name}.")
+
+
+def export_retained_lock(
+    observation: Mapping[str, Any], raw: bytes, destination: str | Path,
+) -> Path:
+    """Export a retained lock already verified against its local realization.
+
+    The caller must establish applicability (e.g. verified cache marker and
+    exact observed fingerprint). The old lock is kept byte-for-byte, not
+    re-resolved. Its conditional package selection may differ on another OS.
+    """
+    validate_lock_sources(raw)
+    python = _validated_python(observation.get("python"))
+    _inventory(observation)
+    destination = Path(destination)
+    if destination.exists() or destination.is_symlink():
+        raise EnvironmentExportError("Export destination must be a new directory.")
+    companion = {
+        "schema": 1, "format": "uv.lock", "relationship": "retained_original_lock",
+        "python": python, "packages": [],
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "limitations": ["Original lock recipe, not an identity; conditional installs may differ."],
+    }
+    destination.mkdir()
+    try:
+        (destination / "uv.lock").write_bytes(raw)
+        (destination / "environment.json").write_text(
+            json.dumps(companion, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+        )
+    except BaseException:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+    return destination / "uv.lock"
