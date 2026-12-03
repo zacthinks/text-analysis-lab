@@ -407,3 +407,73 @@ with Project.open(sys.argv[1]) as project:
             attempts[-1]["coordinator_request_id"]
         )["operation_id"] == operation_id
         assert project.catalog.operation_outputs(operation_id) == output_edges
+
+
+def test_explicit_historical_child_rejects_hidden_invalid_origin(historical, monkeypatch):
+    """Legacy identity projection is unchanged, but strict raw metadata must fail."""
+    from text_analysis_lab.core.secondary_coordinator import (
+        SecondaryCoordinatorError, _verified_executable,
+    )
+    from text_analysis_lab.translators import TextLength
+
+    root, cache, old, marker = historical
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(cache))
+    child = Path(old["child"])
+    direct_url = Path(_run([
+        str(child), "-I", "-c",
+        "from importlib.metadata import distribution; "
+        "print(distribution('text-analysis-lab')._path / 'direct_url.json')",
+    ]).strip())
+    original = direct_url.read_bytes()
+    healthy_origin = json.loads(original)
+    assert healthy_origin["url"].startswith("https://")
+    assert healthy_origin["vcs_info"]["commit_id"] == OLD_TEAL
+    marker_before = marker.read_bytes()
+
+    def legacy_probe():
+        return json.loads(_run([
+            str(child), "-I", "-m", "text_analysis_lab.core.secondary_coordinator", "--probe",
+        ]).strip())
+
+    healthy = legacy_probe()
+    assert healthy["environment_id"] == old["id"]
+    assert "execution_contract" not in healthy
+    with Project.open(root) as project:
+        project.environments.bind_interpreter(old["id"], child)
+        assert _verified_executable(project, old["id"]) == child
+        workspace = root / ".teal" / "geco" / "workspaces" / "coding.geco"
+
+        def snapshot():
+            return (
+                tuple(project.catalog.con.iterdump()),
+                {p.relative_to(workspace): p.read_bytes()
+                 for p in workspace.rglob("*") if p.is_file()},
+                tuple(project.list_operations()),
+            )
+
+        before = snapshot()
+        try:
+            malformed = dict(healthy_origin)
+            del malformed["url"]
+            direct_url.write_text(json.dumps(malformed), encoding="utf-8")
+            # This is precisely the legacy blind spot, not an inventory change.
+            assert legacy_probe() == healthy
+            with pytest.raises(SecondaryCoordinatorError, match=r"installed metadata.*missing or invalid url"):
+                project.translate(
+                    TextLength({"text": "words"}), old["source"],
+                    environment=old["id"], require_valid_environment=False,
+                )
+            assert snapshot() == before
+            with pytest.raises(SecondaryCoordinatorError, match=r"installed metadata.*missing or invalid url"):
+                project.geco.launch("coding", environment=old["id"], device="cpu", warmup=False)
+            assert snapshot() == before
+            assert project.environments.bound_interpreter(old["id"]) == child
+            assert marker.read_bytes() == marker_before
+        finally:
+            direct_url.write_bytes(original)
+        assert _verified_executable(project, old["id"]) == child
+        assert legacy_probe() == healthy
+        assert snapshot() == before
+    assert direct_url.read_bytes() == original
+    assert marker.read_bytes() == marker_before
+    assert _geco_schema(root) == 21
