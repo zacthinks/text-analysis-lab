@@ -207,7 +207,7 @@ def _run(
 
 def _verified_executable(
     project: Project, selected: str, *, isolated: bool = False,
-    resume: bool = False,
+    resume: bool = False, probe_evidence: dict[str, Any] | None = None,
 ) -> Path:
     executable = project.environments.bound_interpreter(selected)
     exit_code, payload, stderr = _run(
@@ -223,6 +223,8 @@ def _verified_executable(
         verify_persistence(project, selected, legacy=legacy, resume=resume)
     except ChildCompatibilityError as exc:
         raise SecondaryCoordinatorError(str(exc)) from exc
+    if probe_evidence is not None:
+        probe_evidence.update(payload)
     return executable
 
 
