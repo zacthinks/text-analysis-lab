@@ -38,6 +38,7 @@ jobs:
       - name: Run acceptance tests
         env:
           TEAL_REAL_MANAGED_ACCEPTANCE: "1"
+          TEAL_REAL_PORTABLE_HISTORY: "1"
         run: uv run pytest --acceptance -m acceptance -q -rs
 
   portable-lock-origin:

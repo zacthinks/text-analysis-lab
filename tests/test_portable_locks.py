@@ -91,14 +91,15 @@ def test_lock_identity_ignores_package_order_but_not_semantics():
 def test_export_import_idempotent_and_rejects_tampering(tmp_path):
     left = _Registry()
     spec = _spec()
-    key = left.register_portable_specification(spec)
-    location = locks.export_specification(left, key, tmp_path / "lock.json")
+    location = locks.export_specification(left, spec, tmp_path / "lock.json")
     data = json.loads(location.read_text())
     assert "cache" not in location.read_text()
     right = _Registry()
-    assert locks.import_specification(right, location) == key
-    assert locks.import_specification(right, location) == key
-    data["environment_id"] = "env_" + "0" * 64
+    first = locks.import_specification(right, location)
+    assert first["specification"] == normalize_environment(spec)
+    assert locks.import_specification(right, location) == first
+    assert not right.data and not left.data
+    data["recipe_id"] = "recipe_" + "0" * 64
     location.write_text(json.dumps(data))
     with pytest.raises(EnvironmentRegistryError):
         locks.import_specification(right, location)
@@ -196,8 +197,8 @@ def test_real_uv_portable_lock_reconstruct_and_delegate(tmp_path, monkeypatch):
             resolved = project.environments.create_specification(
                 teal_extras=["parallel"], gpu=False,
             )
-            logical = resolved["environment_id"]
-        assert project.environments.get(logical)["kind"] == "portable_locked"
+            logical = resolved
+        assert not any(row["historical_recipe"] for row in project.environments.list())
         portable_file = project.environments.export_specification(
             logical, tmp_path / "portable.json",
         )
@@ -206,22 +207,24 @@ def test_real_uv_portable_lock_reconstruct_and_delegate(tmp_path, monkeypatch):
         if exported_output:
             project.environments.export_specification(logical, exported_output)
         first = project.environments.create_from_specification(logical)
-        assert first["environment_id"] == logical
-        assert first["observed_environment_id"] != logical
+        observed_id = first["environment_id"]
+        assert observed_id.startswith("env_")
+        assert first["recipe_id"] == logical["recipe_id"]
         assert first["reused"] is False
         second = project.environments.create_from_specification(logical)
         assert second["reused"] is True
-        project.environments.set_default(logical)
+        assert second["environment_id"] == observed_id
+        project.environments.set_default(observed_id)
         result = project.translate(TextLength({"text": "words"}), source, workers=1, batch_size=2)["output"]
         observed = project.operation_for_artifact(result)
-        assert observed["environment_id"] == logical
+        assert observed["environment_id"] == observed_id
         assert observed["platform_id"] in {p["platform_id"] for p in project.platforms.list()}
         attempts = project.execution_attempts(observed["operation_id"])
-        assert attempts[-1]["environment_id"] == logical
+        assert attempts[-1]["environment_id"] == observed_id
     with Project.open(tmp_path / "project") as reopened:
-        assert logical not in reopened.environments._interpreter_bindings
-        assert reopened.environments.bound_interpreter(logical).is_file()
-        reopened.environments.set_default(logical)
+        assert observed_id not in reopened.environments._interpreter_bindings
+        assert reopened.environments.bound_interpreter(observed_id).is_file()
+        reopened.environments.set_default(observed_id)
         result = reopened.translate(
             TextLength({"text": "characters"}), source.artifact_id,
             workers=1, batch_size=2,
@@ -230,7 +233,7 @@ def test_real_uv_portable_lock_reconstruct_and_delegate(tmp_path, monkeypatch):
         attempt = reopened.execution_attempts(
             reopened.operation_for_artifact(result)["operation_id"]
         )
-        assert attempt[-1]["environment_id"] == logical
+        assert attempt[-1]["environment_id"] == observed_id
 
 
 def test_platform_marker_selects_only_applicable_locked_inventory(monkeypatch):
@@ -276,12 +279,14 @@ def test_changing_artifact_hash_changes_portable_id():
         return normalize_environment(value)
     assert fingerprint_observation(with_hash("a")) != fingerprint_observation(with_hash("b"))
 
-def test_rediscovery_adopts_verified_cache_in_new_project(tmp_path, monkeypatch):
-    """A cache built for Project A can be rebound to an imported lock in B."""
+def test_rediscovery_verifies_observed_cache_without_creating_recipe_row(tmp_path, monkeypatch):
     from contextlib import nullcontext
-    registry = _Registry()
-    portable_id = registry.register_portable_specification(_spec())
-    target = tmp_path / "managed" / "request"
+    from text_analysis_lab import Project
+    from text_analysis_lab.core import environments
+    spec = normalize_environment(_spec())
+    recipe_key = "env_" + fingerprint_observation(spec)
+    root = tmp_path / "managed"
+    target = root / "request"
     target.mkdir(parents=True)
     exe = target / "python"
     exe.write_text("stub")
@@ -294,27 +299,22 @@ def test_rediscovery_adopts_verified_cache_in_new_project(tmp_path, monkeypatch)
              "vcs": "git", "vcs_commit": COMMIT},
         ],
     }
-
-    class Catalog:
-        def __init__(self):
-            self.associations = []
-
-        def register_environment(self, **record):
-            assert record["fingerprint"] == fingerprint_observation(observed)
-            return "env_" + record["fingerprint"]
-
-        def record_environment_realization(self, observed_id, spec_id):
-            self.associations.append((observed_id, spec_id))
-
-    registry._catalog = Catalog()
+    observed_id = "env_" + fingerprint_observation(observed)
+    (target / "portable.json").write_text(json.dumps({
+        "schema_version": 1, "environment_id": recipe_key,
+        "observed_fingerprint": fingerprint_observation(observed),
+    }))
+    (target / "recipe.json").write_text(json.dumps(spec))
+    monkeypatch.setattr(environments, "observe_environment", lambda: observed)
+    monkeypatch.setattr(locks.managed, "_cache_root", lambda: root)
     monkeypatch.setattr(locks, "_cache_target", lambda _: target)
     monkeypatch.setattr(locks, "_verify_cached", lambda *args: observed)
     monkeypatch.setattr(locks.managed, "_request_lock", lambda _: nullcontext())
     monkeypatch.setattr(locks.managed, "_interpreter", lambda _: exe)
-    assert locks.find_cached_portable_interpreter(registry, portable_id) == exe
-    assert registry._catalog.associations == [
-        ("env_" + fingerprint_observation(observed), portable_id),
-    ]
+    with Project.create(tmp_path / "project", "cache") as project:
+        assert locks.find_cached_portable_interpreter(project.environments, observed_id) == exe
+        assert len(project.environments.list()) == 1
+        assert not project.catalog.portable_realizations_for(observed_id)
 
 
 def test_portable_identity_is_independent_of_local_cache_architecture(monkeypatch):

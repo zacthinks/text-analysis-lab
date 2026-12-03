@@ -29,7 +29,7 @@ def observation(label: str, *, package_version: str = "1", name: str = "sample")
         "kind": "observed_unlocked",
         "python": {"implementation": "cpython", "version": "3.11.0"},
         "teal": {"version": "0.12.2"},
-        "distributions": [{"name": name, "version": package_version}, {"name": "teal", "version": label}],
+        "distributions": [{"name": name, "version": package_version}, {"name": "text-analysis-lab", "version": "0.12.2"}, {"name": "probe", "version": str(ord(label))}],
     }
 
 

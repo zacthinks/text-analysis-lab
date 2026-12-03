@@ -504,7 +504,7 @@ def test_secondary_probe_evidence_and_code_compatibility(two_interpreters):
 
 
 @pytest.mark.acceptance
-def test_portable_child_adopts_verified_realization_with_distinct_platform(
+def test_child_ignores_historical_recipe_with_distinct_platform(
     two_interpreters, monkeypatch, tmp_path,
 ):
     """Real B subprocess and installed inventory; source/host metadata controlled.
@@ -604,16 +604,22 @@ def test_portable_child_adopts_verified_realization_with_distinct_platform(
         assert project.get_operation(prior_operation_id)["environment_id"] == observed_b
         assert project.execution_attempts(prior_operation_id)[0]["outcome"] == "failed"
 
-        portable = project.environments.register_portable_specification(spec)
-        project.environments.bind_interpreter(portable, executable)
+        canonical_spec = environments.normalize_environment(spec)
+        portable = project.catalog.register_environment(
+            fingerprint=environments.fingerprint_observation(canonical_spec),
+            schema_version=2, observation_json=environments._canonical_json(canonical_spec),
+        )
+        project.catalog.record_environment_realization(observed_b, portable)
+        with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
+            project.environments.bind_interpreter(portable, executable)
         assert project.environments.opening_id == a
-        assert project.environments.get(portable)["readiness"] == "unverified"
+        assert project.environments.get(portable)["readiness"] == "historical_recipe_only"
         output = project.translate(
-            TextLength({"text": "words"}), source_id, environment=portable,
+            TextLength({"text": "words"}), source_id, environment=observed_b,
             workers=1, batch_size=2,
         )["output"]
         operation = project.operation_for_artifact(output)
-        assert operation["environment_id"] == portable
+        assert operation["environment_id"] == observed_b
         assert operation["platform_id"] != project.platforms.opening_id
         descriptor = json.loads(
             project.storage.operation_descriptor_path(
@@ -624,7 +630,7 @@ def test_portable_child_adopts_verified_realization_with_distinct_platform(
         history = project.execution_attempts(operation["operation_id"])
         assert len(history) == 1
         assert history[0]["platform_id"] == operation["platform_id"]
-        assert history[0]["environment_id"] == portable
+        assert history[0]["environment_id"] == observed_b
         assert history[0]["outcome"] == "complete"
 
         # B now reopens under E2 automatically. An explicit resume of its old
@@ -641,7 +647,7 @@ def test_portable_child_adopts_verified_realization_with_distinct_platform(
         recovery = project.execution_attempts(prior_operation_id)
         assert len(recovery) == 2
         assert [a["outcome"] for a in recovery] == ["failed", "complete"]
-        assert [a["environment_id"] for a in recovery] == [observed_b, portable]
+        assert [a["environment_id"] for a in recovery] == [observed_b, observed_b]
         assert recovery[-1]["platform_id"] == original["platform_id"]
         assert recovery[-1]["coordinator_request_id"]
 
@@ -654,7 +660,7 @@ def test_portable_child_adopts_verified_realization_with_distinct_platform(
         text=True, capture_output=True, timeout=90, check=False,
     )
     assert reopened.returncode == 0, reopened.stderr
-    assert reopened.stdout.strip().splitlines()[-1] == portable
+    assert reopened.stdout.strip().splitlines()[-1] == observed_b
 
 
 @pytest.mark.acceptance
