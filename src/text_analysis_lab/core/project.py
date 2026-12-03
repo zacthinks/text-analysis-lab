@@ -47,6 +47,7 @@ from text_analysis_lab.core.feature_subset import (
 )
 from text_analysis_lab.core.idempotence import (
     AliasSpec,
+    aliases_present_for_reuse,
     finalize_alias_plan,
     prepare_alias_plan,
     reused_outputs,
@@ -1118,10 +1119,12 @@ class Project:
                 alias=alias, overwrite=overwrite, freeze_device=freeze_device,
                 params=params,
             )
-        if alias is None or overwrite:
-            self.environments.check_local_validity(
-                require_valid_environment=require_valid_environment,
-            )
+        if (
+            require_valid_environment
+            and self.environments.opening_id is None
+            and (overwrite or not aliases_present_for_reuse(self, alias))
+        ):
+            self.environments.check_local_validity()
         from text_analysis_lab.translators.feature_matrix import FeatureMatrix
         if not isinstance(freeze_device, bool):
             raise TypeError("freeze_device must be a bool.")
