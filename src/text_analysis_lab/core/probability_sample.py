@@ -350,10 +350,10 @@ class ProbabilitySampleTranslator(BaseTranslator):
             raise ValueError("Cannot probability-sample an empty population.")
         strata = None
         if self.has_strata:
-            strata = [
-                _stratum_scalar(x)
-                for x in _aligned(keys, inputs["strata"], label="strata")
-            ]
+            aligned = _aligned(keys, inputs["strata"], label="strata")
+            if any(pd.api.types.is_scalar(x) and pd.isna(x) for x in aligned):
+                raise ValueError("Probability sample strata cannot contain null/NaN values.")
+            strata = [_stratum_scalar(x) for x in aligned]
 
         if self.design == "bernoulli":
             if self.probability_kind == "scalar":
