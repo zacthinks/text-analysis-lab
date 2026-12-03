@@ -23,6 +23,7 @@ from text_analysis_lab.core.environments import (
     EnvironmentRegistryError,
     fingerprint_observation,
     normalize_environment,
+    normalize_observed,
     observe_environment,
 )
 from text_analysis_lab.core.errors import OperatorError
@@ -163,6 +164,25 @@ def _check_probe(
 
 
 
+def _interpreter_context(executable: Path, isolated: bool) -> tuple[list[str], dict[str, str] | None]:
+    # Use the same isolation and import context for protocol, independent
+    # metadata observation and actual execution. Explicit manual bindings
+    # retain their existing non-isolated execution behavior unless requested.
+    cache_root = executable.parent.parent
+    isolated = isolated or any(
+        (cache_root / marker).is_file()
+        for marker in ("managed.json", "external.json", "portable.json")
+    )
+    args = [str(executable)]
+    if isolated:
+        args.append("-I")
+    env = (
+        {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
+        if isolated else None
+    )
+    return args, env
+
+
 def _run(
     executable: Path,
     action: str,
@@ -171,29 +191,13 @@ def _run(
     timeout: float | None = None,
     isolated: bool = False,
 ) -> tuple[int, dict[str, Any] | None, str]:
-    # A published uv-managed child must use its own site-packages rather than
-    # import the parent's editable TeAL or dependencies through PYTHONPATH.
-    # Older manually bound R1 fixture interpreters retain their original
-    # dependency-sharing behavior.
-    cache_root = executable.parent.parent
-    managed = (
-        (cache_root / "managed.json").is_file()
-        or (cache_root / "external.json").is_file()
-        or (cache_root / "portable.json").is_file()
-    )
-    isolated = isolated or managed
-    args = [str(executable)]
-    if isolated:
-        args.append("-I")
+    args, env = _interpreter_context(executable, isolated)
     args.extend(["-m", "text_analysis_lab.core.secondary_coordinator", action])
     try:
         result = subprocess.run(
             args, input=None if data is None else _json(data), text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-            env=(
-                {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
-                if isolated else None
-            ),
+            env=env,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -206,6 +210,51 @@ def _run(
         return result.returncode, _read_json(result.stdout.strip()), result.stderr[-2000:]
     except SecondaryCoordinatorError:
         return result.returncode, None, result.stderr[-2000:]
+
+
+def _verify_legacy_installed_metadata(
+    project: Project, selected: str, executable: Path,
+    payload: dict[str, Any], *, isolated: bool,
+) -> None:
+    """Independently check raw metadata with the parent's strict observer.
+
+    The legacy protocol projection can omit malformed direct-origin evidence.
+    Do not authorize a legacy writer from its self-reported observation alone.
+    Execute the shared stdlib script, not an import of the child's old parser.
+    The -c wrapper preserves the non-isolated cwd/PYTHONPATH context of -m
+    rather than adding the parent's source directory to the child's sys.path.
+    """
+    args, env = _interpreter_context(executable, isolated)
+    args.extend([
+        "-c", "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')",
+        str(Path(__file__).with_name("environment_metadata.py").resolve()),
+    ])
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=60, env=env, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise SecondaryCoordinatorError(
+            "Unable to independently verify historical child installed metadata."
+        ) from exc
+    if result.returncode != 0:
+        raise SecondaryCoordinatorError(
+            "Historical child installed metadata verification failed "
+            f"(exit={result.returncode}): {result.stderr[-2000:]}"
+        )
+    try:
+        strict = project.environments.verify_observed_executor(
+            selected, _read_json(result.stdout.strip()), payload["environment_id"],
+        )
+        legacy = normalize_observed(payload["observation"])
+    except (EnvironmentRegistryError, SecondaryCoordinatorError) as exc:
+        raise SecondaryCoordinatorError(
+            f"Historical child installed metadata verification failed: {exc}"
+        ) from exc
+    if strict != legacy:
+        raise SecondaryCoordinatorError(
+            "Historical child strict installed metadata disagrees with its protocol observation."
+        )
 
 
 def _verified_executable(
@@ -223,6 +272,8 @@ def _verified_executable(
             f"(exit={exit_code}): {stderr}"
         )
     legacy = _check_probe(project, selected, payload, operation="resume" if resume else operation)
+    if legacy:
+        _verify_legacy_installed_metadata(project, selected, executable, payload, isolated=isolated)
     try:
         verify_persistence(project, selected, legacy=legacy, resume=resume, operation_id=operation_id)
     except ChildCompatibilityError as exc:
