@@ -15,6 +15,7 @@ from text_analysis_lab.core.operator import BaseOperator, InputBatch, Translatio
 from text_analysis_lab.core.translate import _resolve_sources
 from text_analysis_lab.core.types import ArtifactType
 from text_analysis_lab.integrations.geco import (
+    GeCoIntegrationError,
     GeCoPredictorRef,
     LinkedGeCoWorkspace,
 )
@@ -307,19 +308,191 @@ def test_bridge_consumes_neutral_frozen_export_without_geco_dependency():
     assert predictor.provenance["geco_name"] == "quality"
 
 
-def test_export_predictor_rejects_bare_name():
-    class Coder:
-        def predictors(self):
-            return []
-
-    linked = LinkedGeCoWorkspace(
+def _linked_predictor_stub(coder):
+    return LinkedGeCoWorkspace(
         SimpleNamespace(project=object()),
         {"name": "fake", "workspace_path": "fake.geco", "documents_artifact_id": "x"},
-        Coder(),
+        coder,
         None,
     )
+
+
+@pytest.mark.parametrize("kind", ["classifier", "committee"])
+def test_export_predictor_name_and_reference_have_identical_results(kind):
+    native = SimpleNamespace(kind=kind, id=7, code_id=3, name="quality")
+    model = _ColumnProbability(0)
+    calls = []
+
+    class Coder:
+        def predictors(self):
+            return [native]
+
+        def export_predictor(self, ref, *, allow_stale=False):
+            assert ref is native
+            calls.append(allow_stale)
+            if not allow_stale:
+                raise ValueError("stale retained fit")
+            return {
+                "format_version": 1,
+                "sources": [{"source_index": 0, "geometry_id": 2}],
+                "members": [{"estimator": model, "source_index": 0, "positive_class": 1}],
+                "aggregation": None if kind == "classifier" else "mean",
+                "positive_class": 1,
+                "threshold": 0.7,
+                "output_fields": ["prediction", "probability"],
+                "provenance": {"geco_name": native.name, "fit_id": 11},
+                "stale_at_export": True,
+            }
+
+    linked = _linked_predictor_stub(Coder())
+    ref = linked.predictors()[0]
+    for selector in (ref, "quality"):
+        with pytest.raises(ValueError, match="stale retained fit"):
+            linked.export_predictor(selector)
+    old = linked.export_predictor(ref=ref, allow_stale=True)
+    for requested_kind in (None, kind):
+        new = linked.export_predictor(
+            "quality", kind=requested_kind, allow_stale=True
+        )
+        assert new.provenance == old.provenance
+        assert new.source_specs == old.source_specs
+        assert new.member_specs == old.member_specs
+        assert new.threshold == old.threshold == 0.7
+        assert new.aggregation == old.aggregation
+        assert new.stale_at_export is True
+        packet = _packet("source_0", np.array([[0.2], [0.9]]), [10, 20])
+        # Identical retained estimator and source routing; no fit method exists.
+        np.testing.assert_allclose(
+            new.models[0].predict_proba(packet.data["matrix"]),
+            old.models[0].predict_proba(packet.data["matrix"]),
+        )
+    assert calls == [False, False, True, True, True]
+
+
+def test_export_predictor_lookup_rejects_missing_mismatched_and_ambiguous_names():
+    classifier = SimpleNamespace(kind="classifier", id=7, code_id=3, name="quality")
+    committee = SimpleNamespace(kind="committee", id=7, code_id=4, name="quality")
+    other_classifier = SimpleNamespace(
+        kind="classifier", id=8, code_id=5, name="quality"
+    )
+    scaler = SimpleNamespace(kind="scaler", id=9, code_id=4, name="future")
+    registry = [classifier, committee, scaler]
+    calls = []
+
+    class Coder:
+        def predictors(self):
+            return registry
+
+        def export_predictor(self, ref, *, allow_stale=False):
+            calls.append(ref)
+            raise RuntimeError("selected native predictor")
+
+    linked = _linked_predictor_stub(Coder())
+    with pytest.raises(GeCoIntegrationError, match="found 2"):
+        linked.export_predictor("quality")
+    for kind, native in (("classifier", classifier), ("committee", committee)):
+        with pytest.raises(RuntimeError, match="selected native predictor"):
+            linked.export_predictor("quality", kind=kind)
+        assert calls[-1] is native
+    calls.clear()
+    for name in ("unknown", "future"):
+        with pytest.raises(GeCoIntegrationError, match="found 0"):
+            linked.export_predictor(name)
+    with pytest.raises(GeCoIntegrationError, match="Predictor kind"):
+        linked.export_predictor("quality", kind="scaler")
+    with pytest.raises(GeCoIntegrationError, match="does not match"):
+        linked.export_predictor(linked.predictors()[0], kind="committee")
     with pytest.raises(TypeError, match="GeCoPredictorRef"):
-        linked.export_predictor("quality")  # type: ignore[arg-type]
+        linked.export_predictor(7)
+    with pytest.raises(GeCoIntegrationError, match="Unsupported"):
+        linked.export_predictor(linked.predictors()[-1])
+    registry.append(other_classifier)
+    with pytest.raises(GeCoIntegrationError, match="found 2"):
+        linked.export_predictor("quality", kind="classifier")
+    assert calls == []
+
+
+@pytest.mark.parametrize("change", ["renamed", "deleted", "code_changed", "duplicate"])
+def test_export_predictor_rejects_noncurrent_native_reference(change):
+    native = SimpleNamespace(kind="classifier", id=7, code_id=3, name="quality")
+    registry = [native]
+
+    class Coder:
+        def predictors(self):
+            return registry
+
+        def export_predictor(self, ref, *, allow_stale=False):
+            pytest.fail("Noncurrent reference reached native export")
+
+    linked = _linked_predictor_stub(Coder())
+    ref = linked.predictors()[0]
+    if change == "renamed":
+        native.name = "renamed"
+    elif change == "deleted":
+        registry.clear()
+    elif change == "code_changed":
+        native.code_id = 4
+    else:
+        registry.append(SimpleNamespace(**vars(native)))
+    with pytest.raises(GeCoIntegrationError, match="no longer uniquely current"):
+        linked.export_predictor(ref)
+
+
+def test_export_predictor_legacy_classifier_name_and_reference():
+    spec = {
+        "classifier_spec_id": 7, "code_id": 3, "name": "quality",
+        "geometry_id": 2, "geometry_name": "tfidf",
+    }
+    specs = [spec]
+    calls = []
+    model = _ColumnProbability(0)
+
+    class Coder:
+        def classifier_specs(self):
+            return specs
+
+        def classifier_status(self, *, code_id, classifier_spec_ids):
+            assert code_id == 3 and classifier_spec_ids == [7]
+            return {"classifiers": [{"status": "stale"}]}
+
+        def export_classifier(self, name):
+            calls.append(name)
+            return model
+
+    linked = _linked_predictor_stub(Coder())
+    ref = linked.predictors()[0]
+    for selector in (ref, "quality"):
+        with pytest.raises(GeCoIntegrationError, match="stale retained fit"):
+            linked.export_predictor(selector)
+    assert calls == []
+    old = linked.export_predictor(ref, allow_stale=True)
+    new = linked.export_predictor("quality", kind="classifier", allow_stale=True)
+    assert new.provenance == old.provenance
+    assert new.member_specs == old.member_specs
+    assert new.source_specs == old.source_specs
+    assert calls == ["quality", "quality"]
+    with pytest.raises(GeCoIntegrationError, match="found 0"):
+        linked.export_predictor("quality", kind="committee")
+
+    # A name-only legacy API must never export another classifier's retained fit.
+    calls.clear()
+    specs.append({**spec, "classifier_spec_id": 8, "code_id": 4})
+    with pytest.raises(GeCoIntegrationError, match="found 2"):
+        linked.export_predictor("quality", allow_stale=True)
+    with pytest.raises(GeCoIntegrationError, match="no longer uniquely current"):
+        linked.export_predictor(ref, allow_stale=True)
+    specs.pop()
+    spec["name"] = "renamed"
+    with pytest.raises(GeCoIntegrationError, match="no longer uniquely current"):
+        linked.export_predictor(ref, allow_stale=True)
+    spec["name"] = "quality"
+    spec["code_id"] = 4
+    with pytest.raises(GeCoIntegrationError, match="no longer uniquely current"):
+        linked.export_predictor(ref, allow_stale=True)
+    specs.clear()
+    with pytest.raises(GeCoIntegrationError, match="no longer uniquely current"):
+        linked.export_predictor(ref, allow_stale=True)
+    assert calls == []
 
 
 class _FutureStacker:
