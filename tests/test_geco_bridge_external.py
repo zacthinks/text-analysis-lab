@@ -64,6 +64,7 @@ class _FakeGeometricCoder:
         assert overwrite is False
         path = Path(project_dir)
         path.mkdir(parents=True, exist_ok=False)
+        (path / "project.sqlite3").touch()
         coder = cls(path, data, keys, text, metadata, external_provider)
         cls._registry[str(path.resolve())] = coder
         return coder
@@ -1308,3 +1309,97 @@ def test_topic_batch_concurrent_sessions_and_error_parity(tmp_path: Path, monkey
         for matrix, labels in results:
             np.testing.assert_array_equal(matrix, np.array([[6., 1.], [2., 0.]]))
             assert len(labels) == 2
+
+
+def test_create_reuses_exploratory_workspace_without_rebuilding(tmp_path, monkeypatch):
+    import text_analysis_lab.integrations.geco as bridge
+
+    _FakeGeometricCoder._registry.clear()
+    monkeypatch.setattr(bridge, "_load_geometric_coder", lambda: _FakeGeometricCoder)
+    monkeypatch.setattr(bridge, "_installed_geco_version", lambda: "0.next-test")
+    path = tmp_path / "reuse"
+    with teal.Project.create(path, name="reuse") as project:
+        docs = _seed_table(project)
+        display = _seed_display_table(project, field="visible")
+        linked = project.geco.create(
+            "explore", documents=docs, text_field="text", metadata_fields=["year"],
+        )
+        manifest = linked.manifest
+        db = linked.path / "project.sqlite3"
+        stamp = db.stat().st_mtime_ns
+        geometry = project.translate(
+            CountVectorizer(text_field="text", min_df=1), docs
+        )["output"]
+        geometry_id = linked.add_geometry("later", geometry)
+        coder = linked.coder
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Reuse must not create or materialize a workspace")
+
+        monkeypatch.setattr(_FakeGeometricCoder, "create_external", unexpected)
+        monkeypatch.setattr(bridge.GeCoManager, "_source_document_frame", unexpected)
+        monkeypatch.setattr(bridge.TeALGeCoProvider, "geometry_matrix", unexpected)
+        assert project.geco.create(
+            "explore", documents=docs.artifact_id, text_field="text",
+            metadata_fields=["year"],
+        ) is linked
+        assert project.geco.create(
+            "explore", documents=docs, text_field="text", metadata_fields=["year"],
+            geometry=geometry, geometry_name="later",
+        ) is linked
+        for changes in (
+            {"documents": display},
+            {"text": display},
+            {"display_text": display},
+            {"text_field": "other"},
+            {"display_text_field": "other"},
+            {"metadata_fields": []},
+            {"geometry": geometry, "geometry_name": "missing"},
+        ):
+            options = dict(documents=docs, text_field="text", metadata_fields=["year"])
+            options.update(changes)
+            with pytest.raises(GeCoIntegrationError, match="incompatible"):
+                project.geco.create("explore", **options)
+        assert linked.manifest == manifest
+        assert db.stat().st_mtime_ns == stamp
+
+    with teal.Project.open(path) as project:
+        reopened = project.geco.create(
+            "explore", documents="art_docs", text_field="text", metadata_fields=["year"],
+        )
+        assert reopened.coder is coder
+        assert reopened.manifest == manifest
+        assert reopened.coder.geometries()[0]["geometry_id"] == geometry_id
+        assert reopened.predictors()[0].id == 17
+        assert db.stat().st_mtime_ns == stamp
+
+
+def test_create_rejects_half_state_and_preserves_explicit_overwrite(tmp_path, monkeypatch):
+    import text_analysis_lab.integrations.geco as bridge
+
+    _FakeGeometricCoder._registry.clear()
+    monkeypatch.setattr(bridge, "_load_geometric_coder", lambda: _FakeGeometricCoder)
+    monkeypatch.setattr(bridge, "_installed_geco_version", lambda: "0.next-test")
+    with teal.Project.create(tmp_path / "half", name="half") as project:
+        docs = _seed_table(project)
+        options = dict(documents=docs, text_field="text")
+        manager = project.geco
+        orphan = manager._workspace_path("orphan")
+        orphan.mkdir()
+        marker = orphan / "keep"
+        marker.write_text("keep")
+        with pytest.raises(GeCoIntegrationError, match="incomplete"):
+            manager.create("orphan", **options)
+        assert marker.read_text() == "keep"
+
+        linked = manager.create("example", **options)
+        replacement = manager.create("example", **options, overwrite=True)
+        assert replacement is not linked
+        assert linked.coder.closed
+        manifest_path = manager._manifest_path("example")
+        before = manifest_path.read_bytes()
+        (replacement.path / "project.sqlite3").unlink()
+        with pytest.raises(GeCoIntegrationError, match="incomplete"):
+            manager.create("example", **options)
+        assert manifest_path.read_bytes() == before
+        assert not (replacement.path / "project.sqlite3").exists()
