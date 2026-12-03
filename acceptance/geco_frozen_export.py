@@ -144,6 +144,8 @@ def test_real_frozen_predictor(tmp_path, monkeypatch, mode):
         exported = coder.export_predictor(ref)
         bridge_ref = next(r for r in linked.predictors() if r.kind == kind and r.id == predictor_id)
         predictor = linked.export_predictor(bridge_ref)
+        named_predictor = linked.export_predictor(bridge_ref.name)
+        assert named_predictor.to_json_state() == predictor.to_json_state()
         assert predictor.aggregation_kind == expected_kind
         assert [m.classifier_spec_id for m in exported.members] == member_ids
         assert [m.classifier_fit_id for m in exported.members] == [
@@ -192,6 +194,9 @@ def test_real_frozen_predictor(tmp_path, monkeypatch, mode):
         np.testing.assert_allclose(native.probability, expected, rtol=1e-8, atol=1e-10)
         np.testing.assert_array_equal(native.prediction, expected >= exported.threshold)
         standalone = predictor.translate(*inputs)
+        named = named_predictor.translate(*inputs)
+        np.testing.assert_array_equal(named["prediction"], standalone["prediction"])
+        np.testing.assert_allclose(named["probability"], standalone["probability"], rtol=0, atol=0)
         np.testing.assert_allclose(standalone["probability"], expected, rtol=1e-8, atol=1e-10)
         np.testing.assert_array_equal(standalone["prediction"], native.prediction)
 
