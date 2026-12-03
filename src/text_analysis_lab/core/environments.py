@@ -91,7 +91,13 @@ def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
             raise InvalidEnvironmentError("unreadable METADATA") from None
     try:
         name = str(dist.metadata.get("Name") or "").strip()
-        version = str(dist.version or "").strip()
+        try:
+            version = str(dist.version or "").strip()
+        except KeyError:
+            # The importlib_metadata backport raises for an absent Version;
+            # the stdlib implementation may return None. Diagnose both alike
+            # without retaining the exception's potentially host-specific path.
+            version = ""
     except (OSError, UnicodeError, TypeError, AttributeError):
         raise InvalidEnvironmentError("unreadable distribution metadata") from None
     if not name or not version:
