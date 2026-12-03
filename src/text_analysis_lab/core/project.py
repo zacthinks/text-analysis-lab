@@ -36,7 +36,7 @@ from text_analysis_lab.core.errors import (
     PipelineError,
 )
 from text_analysis_lab.core.environments import (
-    EnvironmentRegistry, InvalidEnvironmentError, observe_environment,
+    EnvironmentRegistry, InvalidEnvironmentError,
 )
 from text_analysis_lab.core.platforms import PlatformRegistry
 from text_analysis_lab.core.feature_subset import (
@@ -171,6 +171,8 @@ class Project:
             raise TypeError("require_valid_environment must be a bool.")
         if require_valid_environment:
             try:
+                from text_analysis_lab.core.environments import observe_environment
+
                 observe_environment()
             except InvalidEnvironmentError as exc:
                 raise InvalidEnvironmentError(
@@ -1116,9 +1118,6 @@ class Project:
                 alias=alias, overwrite=overwrite, freeze_device=freeze_device,
                 params=params,
             )
-        self.environments.check_local_validity(
-            require_valid_environment=require_valid_environment,
-        )
         from text_analysis_lab.translators.feature_matrix import FeatureMatrix
         if not isinstance(freeze_device, bool):
             raise TypeError("freeze_device must be a bool.")
@@ -1139,7 +1138,8 @@ class Project:
             return feature_matrix(
                 self, translator, sources, workers=workers, batch_size=batch_size,
                 batch_by=batch_by, max_outstanding_units=max_outstanding_units,
-                memo=memo, alias=alias, overwrite=overwrite, **params,
+                memo=memo, alias=alias, overwrite=overwrite,
+                require_valid_environment=require_valid_environment, **params,
             )
         return _translate(
             self,
@@ -1154,6 +1154,7 @@ class Project:
             overwrite=overwrite,
             freeze_device=freeze_device,
             coordinator_request_id=_coordinator_request_id,
+            require_valid_environment=require_valid_environment,
             **params,
         )
 
@@ -1193,8 +1194,10 @@ class Project:
         execution = {}
         if device is not None:
             execution["device"] = device
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
         if not require_valid_environment:
-            execution["require_valid_environment"] = require_valid_environment
+            execution["require_valid_environment"] = False
         return pipeline.run_artifacts(self, sources, outputs=outputs, **execution)
 
     def resume_operation(
