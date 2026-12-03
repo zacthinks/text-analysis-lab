@@ -649,13 +649,13 @@ class Pipeline:
                     f"{stage.translator.__class__.__name__}; Pipelines are transform-only."
                 )
 
-            execution = (
+            execution: dict[str, Any] = (
                 {"device": device}
                 if device is not None and stage.translator.supports_execution_device()
                 else {}
             )
             if not require_valid_environment:
-                execution['require_valid_environment'] = False
+                execution["require_valid_environment"] = False
             produced = project.translate(stage.translator, bound, **execution)
             for label, artifact in produced.items():
                 stage_values[(stage_name, label)] = artifact
