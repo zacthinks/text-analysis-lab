@@ -1100,7 +1100,7 @@ class Project:
         expose a typed ``translate(project, ...)`` convenience method that
         delegates here.
         """
-        # R1: unsupported cross-interpreter requests are checked and delegated
+        # Unsupported cross-interpreter requests are checked and delegated
         # before any local scientific work, ID allocation, or alias changes.
         if type(require_valid_environment) is not bool:
             raise TypeError("require_valid_environment must be a bool.")
@@ -1117,6 +1117,10 @@ class Project:
                 max_outstanding_units=max_outstanding_units, memo=memo,
                 alias=alias, overwrite=overwrite, freeze_device=freeze_device,
                 params=params,
+            )
+        if alias is None or overwrite:
+            self.environments.check_local_validity(
+                require_valid_environment=require_valid_environment,
             )
         from text_analysis_lab.translators.feature_matrix import FeatureMatrix
         if not isinstance(freeze_device, bool):
@@ -1210,8 +1214,13 @@ class Project:
         """Resume a previously recorded resumable operation as configured."""
         operation = self.catalog.get_operation(str(operation_id))
         operation_type = str(operation["operation_type"])
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
         self.environments.refresh_local()
-        if operation["environment_id"] is None and self.catalog.list_execution_attempts(str(operation_id)):
+        if operation["environment_id"] is None and (
+            operation["platform_id"] is not None
+            or self.catalog.list_execution_attempts(str(operation_id))
+        ):
             raise OperatorError(
                 "Cannot resume a checkpoint with unknown execution environment identity."
             )
