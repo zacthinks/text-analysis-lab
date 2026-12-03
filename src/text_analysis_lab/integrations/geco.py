@@ -461,6 +461,7 @@ class LinkedGeCoWorkspace:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Freeze a complete multi-code focus task into one binary TeAL artifact.
 
@@ -548,6 +549,7 @@ class LinkedGeCoWorkspace:
             memo=provenance,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def resource_diagnostics(self) -> pd.DataFrame:
@@ -613,6 +615,7 @@ class LinkedGeCoWorkspace:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Freeze current atomic human Present/Absent judgments into TeAL."""
         frame = self._coder.export_codes(code)
@@ -652,6 +655,7 @@ class LinkedGeCoWorkspace:
             memo=provenance,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def predictors(self) -> list[GeCoPredictorRef]:
