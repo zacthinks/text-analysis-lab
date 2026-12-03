@@ -37,6 +37,7 @@ def feature_matrix(
     alias: Any = None,
     overwrite: bool = False,
     require_valid_environment: bool = True,
+    _selected_environment_id: str | None = None,
     **params: Any,
 ) -> Mapping[str, Any]:
     """Create an ordinary matrix artifact with an opt-in computed-data provider."""
@@ -66,6 +67,10 @@ def feature_matrix(
     if alias_plan is not None and alias_plan.reuse:
         return reused_outputs(project, alias_plan)
     project.environments.refresh_local()
+    if _selected_environment_id is not None:
+        project.environments.require_local_execution(
+            _selected_environment_id, require_valid_environment=require_valid_environment,
+        )
     project.environments.check_local_validity(
         require_valid_environment=require_valid_environment,
     )
