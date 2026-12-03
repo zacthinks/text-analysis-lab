@@ -29,6 +29,7 @@ from text_analysis_lab.core.environments import (
 )
 from text_analysis_lab.core.secondary_coordinator import (
     PROTOCOL_VERSION,
+    SecondaryCoordinatorError,
     _pilot_code_digest,
     _run,
 )
@@ -268,7 +269,10 @@ def _interpreter(directory: Path) -> Path:
 def _probe(executable: Path, request: dict[str, Any]) -> dict[str, Any]:
     if not executable.is_file():
         raise ManagedEnvironmentError("Managed interpreter is missing.")
-    exit_code, payload, stderr = _run(executable, "--probe", timeout=120, isolated=True)
+    try:
+        exit_code, payload, stderr = _run(executable, "--probe", timeout=120, isolated=True)
+    except SecondaryCoordinatorError as exc:
+        raise ManagedEnvironmentError("Managed TeAL child probe could not complete.") from exc
     if exit_code or payload is None:
         raise ManagedEnvironmentError(f"Managed TeAL child probe failed: {stderr[-500:]}")
     if payload.get("protocol_version") != PROTOCOL_VERSION:
