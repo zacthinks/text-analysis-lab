@@ -46,6 +46,27 @@ def software(version="3.11.15", torch="2.14.1", teal_source="a" * 40):
     }
 
 
+def _legacy_recipe(project, spec):
+    """Emulate rows persisted by the released registry, not its new write API."""
+    normalized = normalize_environment(spec)
+    fingerprint = fingerprint_observation(normalized)
+    environment_id = "env_" + fingerprint
+    with project.catalog.con as con:
+        con.execute(
+            "INSERT INTO project_environments VALUES (?, ?, ?, ?, ?)",
+            (environment_id, fingerprint, 2, environments._canonical_json(normalized), "legacy"),
+        )
+        project.catalog._ensure_generated_environment_name(con, environment_id, fingerprint)
+    return environment_id
+
+def _legacy_edge(project, observed_id, recipe_id):
+    with project.catalog.con as con:
+        con.execute(
+            "INSERT INTO environment_realizations VALUES (?, ?, ?)",
+            (observed_id, recipe_id, "legacy"),
+        )
+
+
 def machine(os_name="Windows", driver="551.23"):
     return {
         "schema_version": 1,
@@ -108,29 +129,45 @@ def test_absent_gpu_firmware_or_nvidia_tools_are_normal(monkeypatch):
     assert len(fingerprint_platform(captured)) == 64
 
 
-def test_verified_portable_spec_is_registered_but_not_claimed_executable(tmp_path, monkeypatch):
+def test_uninstalled_recipes_are_not_registry_identities(tmp_path, monkeypatch):
     location = tmp_path / "study"
     state = {"platform": machine()}
     monkeypatch.setattr(platforms, "observe_platform", lambda: state["platform"])
     with Project.create(location, "study") as project:
-        a = project.environments.register_portable_specification(software())
-        b = project.environments.register_portable_specification(software())
-        assert a == b
-        assert project.environments.get(a)["kind"] == "portable_locked"
-        assert project.environments.get(a)["readiness"] == "unverified"
-        original = project.platforms.opening_id
-        assert project.platforms.get(original)["observation"] == normalize_platform(machine())
+        original = project.environments.opening_id
+        with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
+            project.environments.register_portable_specification(software())
+        assert len(project.environments.list()) == 1
+        spec = normalize_environment(software())
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.register_environment(fingerprint=fingerprint_observation(spec), schema_version=2, observation_json=environments._canonical_json(spec))
+        historical = _legacy_recipe(project, spec)
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.set_execution_context(historical, project.platforms.opening_id)
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.register_operation(operation_id="unwritten", operation_type="translate", operator_id="unwritten", environment_id=historical)
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.begin_execution_attempt("unwritten", environment_id=historical, platform_id=project.platforms.opening_id)
+        assert project.environments.get(historical)["historical_recipe"]
+        assert project.environments.get(historical)["readiness"] == "historical_recipe_only"
+        for selector in (historical, project.environments.get(historical)["name"]):
+            with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
+                project.environments.set_default(selector)
+            with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
+                project.environments.resolve(selector)
+            with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
+                project.environments.bound_interpreter(selector)
+        assert not project.environments.equivalent_executor_identities(historical, historical)
+        assert not project.environments.equivalent_executor_identities(None, None)
+        assert project.environments.opening_id == original
+        original_platform = project.platforms.opening_id
 
     state["platform"] = machine("Darwin")
     with Project.open(location) as project:
-        assert project.environments.register_portable_specification(software()) == a
-        assert project.platforms.opening_id != original
+        assert project.environments.opening_id == original
+        assert project.platforms.opening_id != original_platform
         assert len(project.platforms.list()) == 2
-
-    state["platform"] = machine("Darwin", "999")
-    with Project.open(location) as project:
-        assert project.environments.register_portable_specification(software()) == a
-        assert len(project.platforms.list()) == 3
+        assert len(project.environments.list()) == 2
 
 
 def test_observed_software_stable_across_os_only_changes(monkeypatch):
@@ -176,10 +213,10 @@ def test_local_operations_write_both_ids_catalog_and_descriptors(tmp_path, monke
         assert project.environments.opening_id == row["environment_id"]
 
 
-def test_verified_local_realization_is_same_logical_environment_across_platforms(
+def test_historical_realization_does_not_replace_observed_identity(
     tmp_path, monkeypatch,
 ):
-    """A verified, pinned software recipe is the execution ID on both hosts."""
+    """Matching historical associations are inert even on the same inventory."""
     raw = {
         "schema_version": 2,
         "kind": "observed_unlocked",
@@ -211,24 +248,26 @@ def test_verified_local_realization_is_same_logical_environment_across_platforms
     directory = tmp_path / "study"
     with Project.create(directory, "study") as project:
         observed_id = project.environments.opening_id
-        portable_id = project.environments.register_portable_specification(spec)
+        portable_id = _legacy_recipe(project, spec)
         assert portable_id != observed_id
-        assert project.environments.get(portable_id)["readiness"] == "unverified"
-        project.environments.verify_current_portable(portable_id)
-        assert project.environments.default["environment_id"] == portable_id
+        _legacy_edge(project, observed_id, portable_id)
+        assert project.environments.get(portable_id)["readiness"] == "historical_recipe_only"
+        with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
+            project.environments.verify_current_portable(portable_id)
+        assert project.environments.default["environment_id"] == observed_id
 
         source = tmp_path / "texts.csv"
         pd.DataFrame({"text": ["one two"]}).to_csv(source, index=False)
         artifact = project.read_csv(source, text_fields="text", metadata_fields=None)
         operation = project.operation_for_artifact(artifact)
-        assert operation["environment_id"] == portable_id
+        assert operation["environment_id"] == observed_id
         assert operation["platform_id"] == project.platforms.opening_id
         windows_platform_id = project.platforms.opening_id
 
     current["value"] = machine("Darwin")
     with Project.open(directory) as project:
-        assert project.environments.opening_id == portable_id
-        assert project.environments.default["environment_id"] == portable_id
+        assert project.environments.opening_id == observed_id
+        assert project.environments.default["environment_id"] == observed_id
         assert project.platforms.opening_id != windows_platform_id
         assert project.environments.get(observed_id)["kind"] == "observed_unlocked"
         assert project.environments.get(portable_id)["kind"] == "portable_locked"
@@ -238,7 +277,7 @@ def test_verified_local_realization_is_same_logical_environment_across_platforms
     with Project.open(directory) as project:
         assert project.environments.opening_id != portable_id
         assert project.environments.default["kind"] == "observed_unlocked"
-        with pytest.raises(environments.EnvironmentRegistryError, match="does not match"):
+        with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
             project.environments.verify_current_portable(portable_id)
 
 
@@ -405,7 +444,7 @@ def test_portable_registration_rejects_untrusted_nested_metadata(tmp_path, locat
     with Project.create(tmp_path / "study", "study") as project:
         before = len(project.environments.list())
         with pytest.raises(environments.EnvironmentRegistryError):
-            project.environments.register_portable_specification(spec)
+            normalize_environment(spec)
         assert len(project.environments.list()) == before
 
 
@@ -446,17 +485,17 @@ def test_metadata_verification_is_not_artifact_verification(tmp_path, monkeypatc
     ).hexdigest()
     monkeypatch.setattr(environments, "observe_environment", lambda: copy.deepcopy(raw))
     with Project.create(tmp_path / "study", "study") as project:
-        env_id = project.environments.register_portable_specification(spec)
+        env_id = _legacy_recipe(project, spec)
         assert project.environments.get(env_id)["verification_level"] == "not_verified"
-        record = project.environments.verify_current_portable(env_id)
-        assert record["verification_level"] == "installed_metadata_match"
+        record = project.environments.get(project.environments.opening_id)
+        assert record["verification_level"] == "observed_inventory"
         assert record["verification_level"] != "artifact_verified"
 
 
 def test_same_lock_verifies_two_different_platform_specific_installations(
     tmp_path, monkeypatch,
 ):
-    """CUDA on Windows and CPU on Linux adopt exactly one portable ID."""
+    """CUDA on Windows and CPU on Linux retain distinct observed IDs."""
     state = {"torch": "2.14.1+cu130", "os": "Windows"}
 
     def observed():
@@ -490,19 +529,20 @@ def test_same_lock_verifies_two_different_platform_specific_installations(
 
     directory = tmp_path / "portable-project"
     with Project.create(directory, "portable-project") as project:
-        portable_id = project.environments.register_portable_specification(spec)
-        project.environments.verify_current_portable(portable_id)
+        portable_id = _legacy_recipe(project, spec)
         original_platform = project.platforms.opening_id
-        original_observed = project.environments._observed_id
+        original_observed = project.environments.opening_id
+        _legacy_edge(project, original_observed, portable_id)
 
     state.update(torch="2.14.1", os="Linux")
     with Project.open(directory) as project:
         assert project.platforms.opening_id != original_platform
         assert project.environments.opening_id != portable_id  # new, unverified inventory
-        project.environments.verify_current_portable(portable_id)
-        assert project.environments.opening_id == portable_id
-        assert project.environments._observed_id != original_observed
-        assert project.environments.get(portable_id)["verification_level"] == "installed_metadata_match"
+        second = project.environments.opening_id
+        _legacy_edge(project, second, portable_id)
+        assert second != original_observed
+        assert not project.environments.equivalent_executor_identities(second, original_observed)
+        assert project.environments.get(portable_id)["verification_level"] == "not_verified"
         assert len([row for row in project.environments.list()
                     if row["kind"] == "portable_locked"]) == 1
 
@@ -538,7 +578,7 @@ def test_portable_lock_rejects_inconsistent_exact_realizations(tmp_path, manifes
     with Project.create(tmp_path / "study", "study") as project:
         before = len(project.environments.list())
         with pytest.raises(environments.EnvironmentRegistryError, match="Portable realization|Duplicate package"):
-            project.environments.register_portable_specification(spec)
+            normalize_environment(spec)
         assert len(project.environments.list()) == before
 
 

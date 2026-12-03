@@ -1471,10 +1471,10 @@ def test_stale_attempt_id_cannot_finish_new_recovery(tmp_path: Path):
         ]
 
 
-def test_observed_operation_resumes_locally_after_verified_portable_adoption(
+def test_observed_operation_resumes_locally_despite_historical_portable_associations(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    """E1 history remains runnable locally after the same interpreter adopts E2."""
+    """Historical associations never change a verified local checkpoint identity."""
     import copy
     import hashlib
     import json
@@ -1540,19 +1540,27 @@ def test_observed_operation_resumes_locally_after_verified_portable_adoption(
                 ).encode("utf-8")).hexdigest(),
             },
         }
-        second = project.environments.register_portable_specification(spec)
+        canonical_spec = environments.normalize_environment(spec)
+        legacy_fingerprint = environments.fingerprint_observation(canonical_spec)
+        second = "env_" + legacy_fingerprint
+        with project.catalog.con as con:
+            con.execute(
+                "INSERT INTO project_environments VALUES (?, ?, ?, ?, ?)",
+                (second, legacy_fingerprint, 2, environments._canonical_json(canonical_spec), "legacy"),
+            )
+            project.catalog._ensure_generated_environment_name(con, second, legacy_fingerprint)
+            con.execute(
+                "INSERT INTO environment_realizations VALUES (?, ?, ?)",
+                (first, second, "legacy"),
+            )
         assert first != second
         assert not project.environments.equivalent_executor_identities(first, second)
-        unverified_spec = copy.deepcopy(spec)
-        unverified_spec["extras"] = ["unverified-alternative"]
-        unverified = project.environments.register_portable_specification(unverified_spec)
-        assert unverified not in {first, second}
-        project.environments.verify_current_portable(second)
-        assert not project.environments.equivalent_executor_identities(first, unverified)
-        assert not project.environments.equivalent_executor_identities(second, unverified)
-        assert project.environments.opening_id == second
+        assert not project.environments.equivalent_executor_identities(second, second)
+        with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
+            project.environments.verify_current_portable(second)
+        project.environments.refresh_local()
+        assert project.environments.opening_id == first
         assert project.environments.is_current_interpreter(first)
-        assert project.environments.equivalent_executor_identities(first, second)
 
         # Regression: routing through a secondary interpreter would fail here
         # because the user never bound one. There must be no process launch.
@@ -1571,10 +1579,10 @@ def test_observed_operation_resumes_locally_after_verified_portable_adoption(
         assert descriptor["environment_id"] == first
         attempts = project.execution_attempts(operation_id)
         assert [attempt["outcome"] for attempt in attempts] == ["failed", "complete"]
-        assert [attempt["environment_id"] for attempt in attempts] == [first, second]
+        assert [attempt["environment_id"] for attempt in attempts] == [first, first]
 
     with teal.Project.open(location) as reopened:
-        assert reopened.environments.opening_id == second
+        assert reopened.environments.opening_id == first
         assert reopened.environments.is_current_interpreter(first)
         assert reopened.get_operation(operation_id)["environment_id"] == first
 

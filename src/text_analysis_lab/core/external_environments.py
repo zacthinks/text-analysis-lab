@@ -22,65 +22,18 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from text_analysis_lab.core import managed_environments as managed
 from text_analysis_lab.core.environments import (
-    OBSERVATION_SCHEMA_VERSION,
-    _canonical_json,
+    InvalidEnvironmentError,
     fingerprint_observation,
-    normalize_environment,
+    _canonical_json,
+    normalize_observed,
+    register_observed,
 )
 
 _MAX_SPEC_BYTES = 8_000_000
 _PYTHON = re.compile(r"^\d+\.\d+\.\d+$")
-# The probe intentionally uses only Python's standard library: TeAL need not
-# exist in the child. It mirrors core.environments._distribution_record.
-_OBSERVATION_PROBE = r"""
-import importlib.metadata as metadata
-import json
-import platform
-import re
-import sys
-from urllib.parse import urlsplit
-records = []
-for dist in metadata.distributions():
-    name = str(dist.metadata.get('Name') or '').strip()
-    version = str(dist.version or '').strip()
-    if not name or not version:
-        raise RuntimeError('Installed distribution has no name/version')
-    row = {'name': re.sub(r'[-_.]+', '-', name).lower(), 'version': version}
-    raw = dist.read_text('direct_url.json')
-    if raw is not None:
-        direct = json.loads(raw)
-        if not isinstance(direct, dict):
-            raise RuntimeError('Malformed installed distribution origin')
-        row['direct_install'] = True
-        if isinstance(direct.get('dir_info'), dict):
-            row['editable'] = bool(direct['dir_info'].get('editable', False))
-        vcs = direct.get('vcs_info')
-        if isinstance(vcs, dict):
-            if vcs.get('vcs') in ('git', 'hg', 'svn', 'bzr'):
-                row['vcs'] = vcs['vcs']
-            commit = vcs.get('commit_id')
-            if isinstance(commit, str) and re.fullmatch(r'[a-fA-F0-9]{7,64}', commit):
-                row['vcs_commit'] = commit.lower()
-        archive = direct.get('archive_info')
-        if isinstance(archive, dict) and isinstance(archive.get('hashes'), dict):
-            digest = archive['hashes'].get('sha256')
-            if isinstance(digest, str) and re.fullmatch(r'[a-fA-F0-9]{64}', digest):
-                row['archive_sha256'] = digest.lower()
-        origin = direct.get('url')
-        if isinstance(origin, str) and urlsplit(origin).scheme == 'file':
-            row['local_install'] = True
-    records.append(row)
-try:
-    teal = metadata.version('text-analysis-lab')
-except metadata.PackageNotFoundError:
-    teal = '0+unknown'
-print(json.dumps({
-    'schema_version': 2, 'kind': 'observed_unlocked',
-    'python': {'implementation': sys.implementation.name,
-               'version': platform.python_version()},
-    'teal': {'version': teal}, 'distributions': records,
-}, sort_keys=True))
-"""
+# Execute the shared stdlib metadata reader directly, without importing or
+# injecting TeAL or packaging into the selected external interpreter.
+_OBSERVATION_PROBE = Path(__file__).with_name("environment_metadata.py")
 
 
 def _bytes(path: Path) -> bytes:
@@ -211,10 +164,12 @@ def plan_from_file(
 
 def _probe(executable: Path, python: str | None) -> dict[str, Any]:
     output = managed._run_command(
-        [str(executable), "-I", "-c", _OBSERVATION_PROBE], timeout=120,
+        [str(executable), "-I", str(_OBSERVATION_PROBE)], timeout=120,
     )
     try:
-        observed = normalize_environment(json.loads(output.splitlines()[-1]))
+        observed = normalize_observed(json.loads(output.splitlines()[-1]))
+    except InvalidEnvironmentError as exc:
+        raise managed.ManagedEnvironmentError(f"Cannot verify installed dependency inventory: {exc}") from exc
     except (ValueError, IndexError, KeyError, TypeError) as exc:
         raise managed.ManagedEnvironmentError("Cannot verify installed dependency inventory.") from exc
     if observed["kind"] != "observed_unlocked" or (python is not None and observed["python"]["version"] != python):
@@ -317,11 +272,7 @@ def create_from_file(
             except BaseException:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
-        environment_id = registry._catalog.register_environment(
-            fingerprint=fingerprint_observation(observed),
-            schema_version=OBSERVATION_SCHEMA_VERSION,
-            observation_json=_canonical_json(observed),
-        )
+        environment_id = register_observed(registry._catalog, observed)
         registry._catalog.register_environment_source(
             environment_id, request["kind"], request["specification_sha256"],
             request["metadata_sha256"],
@@ -356,18 +307,29 @@ def find_cached_external_interpreter(environment_id: str) -> Path | None:
         marker_path = target / "external.json"
         if not marker_path.is_file():
             continue
+        # An unreadable or unrelated marker cannot identify a candidate
+        # for this selected inventory. Only report failures of matching caches.
         try:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(marker, dict) or marker.get("observed_fingerprint") != environment_id[4:]:
+            continue
+        try:
             request = marker["request"]
-            if (marker.get("observed_fingerprint") != environment_id[4:]
-                    or managed._request_key(request) != target.name):
-                continue
+            if not isinstance(request, dict) or managed._request_key(request) != target.name:
+                raise managed.ManagedEnvironmentError("External cache request key differs.")
             with managed._request_lock(root / "locks" / (target.name + ".lock")):
                 observed = _verify(target, request, managed._uv())
-                if fingerprint_observation(observed) == environment_id[4:]:
-                    return managed._interpreter(target)
+                if fingerprint_observation(observed) != environment_id[4:]:
+                    raise managed.ManagedEnvironmentError("External environment installed inventory differs from selected identity.")
+                executable = managed._interpreter(target)
+                if not executable.is_file() or not os.access(executable, os.X_OK):
+                    raise managed.ManagedEnvironmentError("External interpreter is missing or not executable.")
+                return executable
         except (OSError, ValueError, TypeError, KeyError, managed.ManagedEnvironmentError) as exc:
-            first_failure = exc
+            if first_failure is None:
+                first_failure = exc
     if first_failure is not None:
         raise managed.ManagedEnvironmentError(
             "External managed installation failed cache re-verification."

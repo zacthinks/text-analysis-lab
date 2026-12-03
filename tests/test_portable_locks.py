@@ -91,14 +91,15 @@ def test_lock_identity_ignores_package_order_but_not_semantics():
 def test_export_import_idempotent_and_rejects_tampering(tmp_path):
     left = _Registry()
     spec = _spec()
-    key = left.register_portable_specification(spec)
-    location = locks.export_specification(left, key, tmp_path / "lock.json")
+    location = locks.export_specification(left, spec, tmp_path / "lock.json")
     data = json.loads(location.read_text())
     assert "cache" not in location.read_text()
     right = _Registry()
-    assert locks.import_specification(right, location) == key
-    assert locks.import_specification(right, location) == key
-    data["environment_id"] = "env_" + "0" * 64
+    first = locks.import_specification(right, location)
+    assert first["specification"] == normalize_environment(spec)
+    assert locks.import_specification(right, location) == first
+    assert not right.data and not left.data
+    data["recipe_id"] = "recipe_" + "0" * 64
     location.write_text(json.dumps(data))
     with pytest.raises(EnvironmentRegistryError):
         locks.import_specification(right, location)
@@ -196,8 +197,8 @@ def test_real_uv_portable_lock_reconstruct_and_delegate(tmp_path, monkeypatch):
             resolved = project.environments.create_specification(
                 teal_extras=["parallel"], gpu=False,
             )
-            logical = resolved["environment_id"]
-        assert project.environments.get(logical)["kind"] == "portable_locked"
+            logical = resolved
+        assert not any(row["historical_recipe"] for row in project.environments.list())
         portable_file = project.environments.export_specification(
             logical, tmp_path / "portable.json",
         )
@@ -206,22 +207,24 @@ def test_real_uv_portable_lock_reconstruct_and_delegate(tmp_path, monkeypatch):
         if exported_output:
             project.environments.export_specification(logical, exported_output)
         first = project.environments.create_from_specification(logical)
-        assert first["environment_id"] == logical
-        assert first["observed_environment_id"] != logical
+        observed_id = first["environment_id"]
+        assert observed_id.startswith("env_")
+        assert first["recipe_id"] == logical["recipe_id"]
         assert first["reused"] is False
         second = project.environments.create_from_specification(logical)
         assert second["reused"] is True
-        project.environments.set_default(logical)
+        assert second["environment_id"] == observed_id
+        project.environments.set_default(observed_id)
         result = project.translate(TextLength({"text": "words"}), source, workers=1, batch_size=2)["output"]
         observed = project.operation_for_artifact(result)
-        assert observed["environment_id"] == logical
+        assert observed["environment_id"] == observed_id
         assert observed["platform_id"] in {p["platform_id"] for p in project.platforms.list()}
         attempts = project.execution_attempts(observed["operation_id"])
-        assert attempts[-1]["environment_id"] == logical
+        assert attempts[-1]["environment_id"] == observed_id
     with Project.open(tmp_path / "project") as reopened:
-        assert logical not in reopened.environments._interpreter_bindings
-        assert reopened.environments.bound_interpreter(logical).is_file()
-        reopened.environments.set_default(logical)
+        assert observed_id not in reopened.environments._interpreter_bindings
+        assert reopened.environments.bound_interpreter(observed_id).is_file()
+        reopened.environments.set_default(observed_id)
         result = reopened.translate(
             TextLength({"text": "characters"}), source.artifact_id,
             workers=1, batch_size=2,
@@ -230,7 +233,7 @@ def test_real_uv_portable_lock_reconstruct_and_delegate(tmp_path, monkeypatch):
         attempt = reopened.execution_attempts(
             reopened.operation_for_artifact(result)["operation_id"]
         )
-        assert attempt[-1]["environment_id"] == logical
+        assert attempt[-1]["environment_id"] == observed_id
 
 
 def test_platform_marker_selects_only_applicable_locked_inventory(monkeypatch):
@@ -276,15 +279,18 @@ def test_changing_artifact_hash_changes_portable_id():
         return normalize_environment(value)
     assert fingerprint_observation(with_hash("a")) != fingerprint_observation(with_hash("b"))
 
-def test_rediscovery_adopts_verified_cache_in_new_project(tmp_path, monkeypatch):
-    """A cache built for Project A can be rebound to an imported lock in B."""
+def test_rediscovery_verifies_observed_cache_without_creating_recipe_row(tmp_path, monkeypatch):
     from contextlib import nullcontext
-    registry = _Registry()
-    portable_id = registry.register_portable_specification(_spec())
-    target = tmp_path / "managed" / "request"
+    from text_analysis_lab import Project
+    from text_analysis_lab.core import environments
+    spec = normalize_environment(_spec())
+    recipe_key = "env_" + fingerprint_observation(spec)
+    root = tmp_path / "managed"
+    target = root / "request"
     target.mkdir(parents=True)
     exe = target / "python"
     exe.write_text("stub")
+    exe.chmod(0o755)
     observed = {
         "schema_version": 2, "kind": "observed_unlocked",
         "python": {"implementation": "cpython", "version": "3.11.15"},
@@ -294,27 +300,22 @@ def test_rediscovery_adopts_verified_cache_in_new_project(tmp_path, monkeypatch)
              "vcs": "git", "vcs_commit": COMMIT},
         ],
     }
-
-    class Catalog:
-        def __init__(self):
-            self.associations = []
-
-        def register_environment(self, **record):
-            assert record["fingerprint"] == fingerprint_observation(observed)
-            return "env_" + record["fingerprint"]
-
-        def record_environment_realization(self, observed_id, spec_id):
-            self.associations.append((observed_id, spec_id))
-
-    registry._catalog = Catalog()
+    observed_id = "env_" + fingerprint_observation(observed)
+    (target / "portable.json").write_text(json.dumps({
+        "schema_version": 1, "environment_id": recipe_key,
+        "observed_fingerprint": fingerprint_observation(observed),
+    }))
+    (target / "recipe.json").write_text(json.dumps(spec))
+    monkeypatch.setattr(environments, "observe_environment", lambda: observed)
+    monkeypatch.setattr(locks.managed, "_cache_root", lambda: root)
     monkeypatch.setattr(locks, "_cache_target", lambda _: target)
     monkeypatch.setattr(locks, "_verify_cached", lambda *args: observed)
     monkeypatch.setattr(locks.managed, "_request_lock", lambda _: nullcontext())
     monkeypatch.setattr(locks.managed, "_interpreter", lambda _: exe)
-    assert locks.find_cached_portable_interpreter(registry, portable_id) == exe
-    assert registry._catalog.associations == [
-        ("env_" + fingerprint_observation(observed), portable_id),
-    ]
+    with Project.create(tmp_path / "project", "cache") as project:
+        assert locks.find_cached_portable_interpreter(project.environments, observed_id) == exe
+        assert len(project.environments.list()) == 1
+        assert not project.catalog.portable_realizations_for(observed_id)
 
 
 def test_portable_identity_is_independent_of_local_cache_architecture(monkeypatch):
@@ -325,3 +326,201 @@ def test_portable_identity_is_independent_of_local_cache_architecture(monkeypatc
     assert initial["portable_environment_id"] == changed["portable_environment_id"]
     assert initial != changed
     assert fingerprint_observation(_spec()) == portable_id.removeprefix("env_")
+
+
+@pytest.fixture
+def discovery_caches(tmp_path, monkeypatch):
+    """Actual registry and cache markers; fake only interpreter/probe commands."""
+    from text_analysis_lab import Project
+    from text_analysis_lab.core import environments, external_environments as external
+
+    root = tmp_path / "cache"
+    root.mkdir()
+    monkeypatch.setattr(locks.managed, "_cache_root", lambda: root)
+    monkeypatch.setattr(locks.managed, "_uv", lambda: "uv")
+    monkeypatch.setattr(locks.managed, "_local_source_commit", lambda: COMMIT)
+    observed = {
+        "schema_version": 2, "kind": "observed_unlocked",
+        "python": {"implementation": "cpython", "version": "3.11.15"},
+        "teal": {"version": "0.12.2"},
+        "distributions": [
+            {"name": "text-analysis-lab", "version": "0.12.2",
+             "vcs": "git", "vcs_commit": COMMIT},
+        ],
+    }
+    fingerprint = fingerprint_observation(observed)
+    env_id = "env_" + fingerprint
+    changed = copy.deepcopy(observed)
+    changed["distributions"].append({"name": "drift", "version": "1"})
+    invalid = copy.deepcopy(observed)
+    invalid["distributions"].append({"name": "text-analysis-lab", "version": "0.12.3"})
+    monkeypatch.setattr(environments, "observe_environment", lambda: observed)
+    seen = []
+    responses = {}
+
+    def executable(target):
+        exe = locks.managed._interpreter(target)
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"stub")
+        exe.chmod(0o755)
+        return exe
+
+    def write_marker(target, name, data):
+        (target / name).write_text(json.dumps(data), encoding="utf-8")
+
+    def managed_cache():
+        request = {"python": "3.11.15", "teal_version": "0.12.2",
+                   "teal_commit": COMMIT, "teal_extras": [], "gpu": False}
+        target = root / locks.managed._request_key(request)
+        exe = executable(target)
+        write_marker(target, "managed.json", {
+            "schema_version": 1, "request": request,
+            "observed_fingerprint": fingerprint,
+        })
+        responses[exe] = changed
+        return exe
+
+    def external_cache(label):
+        raw = ("# " + label + "\n").encode()
+        source = tmp_path / (label + ".txt")
+        source.write_bytes(raw)
+        request, _, _ = external._request(source, python="3.11.15")
+        target = root / locks.managed._request_key(request)
+        exe = executable(target)
+        (target / "source").mkdir()
+        (target / "source" / "requirements.txt").write_bytes(raw)
+        write_marker(target, "external.json", {
+            "request": request, "observed_fingerprint": fingerprint,
+        })
+        responses[exe] = observed
+        return exe
+
+    def portable_cache():
+        spec = _spec()
+        recipe_key = "env_" + fingerprint_observation(spec)
+        target = locks._cache_target(recipe_key)
+        exe = executable(target)
+        write_marker(target, "portable.json", {
+            "schema_version": locks.PROFILE_SCHEMA, "environment_id": recipe_key,
+            "observed_fingerprint": fingerprint,
+        })
+        write_marker(target, "recipe.json", spec)
+        responses[exe] = observed
+        return exe
+
+    def verify(target, request, uv):
+        exe = locks.managed._interpreter(target)
+        seen.append(exe)
+        return responses[exe], {"status": "not_applicable"}
+
+    def command(args, **kwargs):
+        if args[:3] == ["uv", "pip", "check"]:
+            return ""
+        if len(args) == 3 and args[1] == "-I" and args[2] == str(external._OBSERVATION_PROBE):
+            exe = Path(args[0])
+            seen.append(exe)
+            return json.dumps(responses[exe])
+        raise AssertionError(f"Unexpected command during discovery: {args!r}")
+
+    monkeypatch.setattr(locks.managed, "_verify", verify)
+    monkeypatch.setattr(locks.managed, "_run_command", command)
+    monkeypatch.setattr(locks, "_export_requirements", lambda spec: [
+        locks.Requirement("text-analysis-lab @ git+" + SOURCE + "@" + COMMIT),
+    ])
+    with Project.create(tmp_path / "project", "cache-discovery") as project:
+        assert project.environments.opening_id == env_id
+        yield project.environments, env_id, root, managed_cache, external_cache, portable_cache, responses, invalid, changed, seen
+
+
+@pytest.mark.parametrize("all_fail", [False, True])
+def test_registry_discovery_searches_all_matching_cache_classes(discovery_caches, all_fail):
+    registry, env_id, root, make_managed, make_external, make_portable, responses, invalid, changed, seen = discovery_caches
+    managed_exe = make_managed()
+    external_exe = make_external("external")
+    portable_exe = make_portable()
+    responses[external_exe] = invalid  # parent-only strict observation failure
+    if all_fail:
+        responses[portable_exe] = changed
+
+    # Unreadable and unrelated external markers cannot identify this inventory.
+    for key, marker in (
+        ("0" * 64, "{broken"),
+        ("1" * 64, "[]"),
+        ("2" * 64, json.dumps({"observed_fingerprint": "f" * 64})),
+    ):
+        target = root / key
+        target.mkdir()
+        (target / "external.json").write_text(marker, encoding="utf-8")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    if all_fail:
+        with pytest.raises(locks.managed.ManagedEnvironmentError, match="failed re-verification") as error:
+            registry.bound_interpreter(env_id)
+        message = str(error.value)
+        assert all(kind + ":" in message for kind in ("managed", "external", "portable"))
+        assert "No verified installation" in message
+        assert env_id not in registry._interpreter_bindings
+    else:
+        assert registry.bound_interpreter(env_id) == portable_exe
+        assert registry._interpreter_bindings[env_id] == portable_exe
+    assert seen == [managed_exe, external_exe, portable_exe]
+    assert {p: p.read_bytes() for p in before} == before
+    assert [row["environment_id"] for row in registry.list()] == [env_id]
+
+
+def test_registry_discovery_skips_invalid_external_probe_and_matching_marker(discovery_caches):
+    registry, env_id, root, _, make_external, _, responses, invalid, _, seen = discovery_caches
+    first, second = sorted([make_external("one"), make_external("two")], key=lambda p: p.parent.parent.name)
+    responses[first] = invalid
+    target = root / ("0" * 64)
+    target.mkdir()
+    # A matching malformed marker is a failed candidate, not an early abort.
+    (target / "external.json").write_text(json.dumps({
+        "observed_fingerprint": env_id[4:], "request": [],
+    }), encoding="utf-8")
+    assert registry.bound_interpreter(env_id) == second
+    assert seen == [first, second]
+    assert registry._interpreter_bindings[env_id] == second
+
+
+def test_registry_discovery_ignores_unrelated_malformed_external_markers(discovery_caches):
+    from text_analysis_lab.core import external_environments as external
+    registry, env_id, root, _, _, make_portable, _, _, _, seen = discovery_caches
+    for i, marker in enumerate(("{broken", "null", "[]", '{"observed_fingerprint":"other"}')):
+        target = root / (str(i) * 64)
+        target.mkdir()
+        (target / "external.json").write_text(marker, encoding="utf-8")
+    assert external.find_cached_external_interpreter(env_id) is None
+    portable_exe = make_portable()
+    assert registry.bound_interpreter(env_id) == portable_exe
+    assert seen == [portable_exe]
+
+
+def test_explicit_binding_never_rediscovered_after_probe_failure(discovery_caches, monkeypatch):
+    from text_analysis_lab.core import secondary_coordinator as secondary
+    registry, env_id, _, make_managed, _, make_portable, _, _, changed, seen = discovery_caches
+    explicitly_bound = make_managed()
+    alternative = make_portable()
+    assert explicitly_bound != alternative
+    registry.bind_interpreter(env_id, explicitly_bound)
+
+    # Explicit bindings are verified by the execution gate, not by rediscovery.
+    def probe(exe, *args, **kwargs):
+        assert exe == explicitly_bound
+        return 0, {
+            "protocol_version": secondary.PROTOCOL_VERSION, "kind": "probe",
+            "observation": changed,
+            "environment_id": "env_" + fingerprint_observation(changed),
+            "pilot_code_sha256": "unused", "teal_version": "0.12.2",
+            "observation_schema_version": 2, "python_version": [3, 11, 15],
+        }, ""
+
+    monkeypatch.setattr(secondary, "_run", probe)
+    from types import SimpleNamespace
+    with pytest.raises(EnvironmentRegistryError, match="changed"):
+        secondary._verified_executable(SimpleNamespace(environments=registry), env_id)
+    assert registry._interpreter_bindings[env_id] == explicitly_bound
+    explicitly_bound.unlink()
+    with pytest.raises(EnvironmentRegistryError, match="missing or not executable"):
+        registry.bound_interpreter(env_id)
+    assert seen == []
+    assert registry._interpreter_bindings[env_id] == explicitly_bound
