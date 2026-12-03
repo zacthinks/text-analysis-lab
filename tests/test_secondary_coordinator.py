@@ -605,11 +605,18 @@ def test_child_ignores_historical_recipe_with_distinct_platform(
         assert project.execution_attempts(prior_operation_id)[0]["outcome"] == "failed"
 
         canonical_spec = environments.normalize_environment(spec)
-        portable = project.catalog.register_environment(
-            fingerprint=environments.fingerprint_observation(canonical_spec),
-            schema_version=2, observation_json=environments._canonical_json(canonical_spec),
-        )
-        project.catalog.record_environment_realization(observed_b, portable)
+        legacy_fingerprint = environments.fingerprint_observation(canonical_spec)
+        portable = "env_" + legacy_fingerprint
+        with project.catalog.con as con:
+            con.execute(
+                "INSERT INTO project_environments VALUES (?, ?, ?, ?, ?)",
+                (portable, legacy_fingerprint, 2, environments._canonical_json(canonical_spec), "legacy"),
+            )
+            project.catalog._ensure_generated_environment_name(con, portable, legacy_fingerprint)
+            con.execute(
+                "INSERT INTO environment_realizations VALUES (?, ?, ?)",
+                (observed_b, portable, "legacy"),
+            )
         with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
             project.environments.bind_interpreter(portable, executable)
         assert project.environments.opening_id == a

@@ -1541,11 +1541,18 @@ def test_observed_operation_resumes_locally_despite_historical_portable_associat
             },
         }
         canonical_spec = environments.normalize_environment(spec)
-        second = project.catalog.register_environment(
-            fingerprint=environments.fingerprint_observation(canonical_spec),
-            schema_version=2, observation_json=environments._canonical_json(canonical_spec),
-        )
-        project.catalog.record_environment_realization(first, second)
+        legacy_fingerprint = environments.fingerprint_observation(canonical_spec)
+        second = "env_" + legacy_fingerprint
+        with project.catalog.con as con:
+            con.execute(
+                "INSERT INTO project_environments VALUES (?, ?, ?, ?, ?)",
+                (second, legacy_fingerprint, 2, environments._canonical_json(canonical_spec), "legacy"),
+            )
+            project.catalog._ensure_generated_environment_name(con, second, legacy_fingerprint)
+            con.execute(
+                "INSERT INTO environment_realizations VALUES (?, ?, ?)",
+                (first, second, "legacy"),
+            )
         assert first != second
         assert not project.environments.equivalent_executor_identities(first, second)
         assert not project.environments.equivalent_executor_identities(second, second)

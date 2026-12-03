@@ -49,10 +49,22 @@ def software(version="3.11.15", torch="2.14.1", teal_source="a" * 40):
 def _legacy_recipe(project, spec):
     """Emulate rows persisted by the released registry, not its new write API."""
     normalized = normalize_environment(spec)
-    return project.catalog.register_environment(
-        fingerprint=fingerprint_observation(normalized), schema_version=2,
-        observation_json=environments._canonical_json(normalized),
-    )
+    fingerprint = fingerprint_observation(normalized)
+    environment_id = "env_" + fingerprint
+    with project.catalog.con as con:
+        con.execute(
+            "INSERT INTO project_environments VALUES (?, ?, ?, ?, ?)",
+            (environment_id, fingerprint, 2, environments._canonical_json(normalized), "legacy"),
+        )
+        project.catalog._ensure_generated_environment_name(con, environment_id, fingerprint)
+    return environment_id
+
+def _legacy_edge(project, observed_id, recipe_id):
+    with project.catalog.con as con:
+        con.execute(
+            "INSERT INTO environment_realizations VALUES (?, ?, ?)",
+            (observed_id, recipe_id, "legacy"),
+        )
 
 
 def machine(os_name="Windows", driver="551.23"):
@@ -126,7 +138,16 @@ def test_uninstalled_recipes_are_not_registry_identities(tmp_path, monkeypatch):
         with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
             project.environments.register_portable_specification(software())
         assert len(project.environments.list()) == 1
-        historical = _legacy_recipe(project, software())
+        spec = normalize_environment(software())
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.register_environment(fingerprint=fingerprint_observation(spec), schema_version=2, observation_json=environments._canonical_json(spec))
+        historical = _legacy_recipe(project, spec)
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.set_execution_context(historical, project.platforms.opening_id)
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.register_operation(operation_id="unwritten", operation_type="translate", operator_id="unwritten", environment_id=historical)
+        with pytest.raises(ValueError, match="recipe"):
+            project.catalog.begin_execution_attempt("unwritten", environment_id=historical, platform_id=project.platforms.opening_id)
         assert project.environments.get(historical)["historical_recipe"]
         assert project.environments.get(historical)["readiness"] == "historical_recipe_only"
         for selector in (historical, project.environments.get(historical)["name"]):
@@ -229,7 +250,7 @@ def test_historical_realization_does_not_replace_observed_identity(
         observed_id = project.environments.opening_id
         portable_id = _legacy_recipe(project, spec)
         assert portable_id != observed_id
-        project.catalog.record_environment_realization(observed_id, portable_id)
+        _legacy_edge(project, observed_id, portable_id)
         assert project.environments.get(portable_id)["readiness"] == "historical_recipe_only"
         with pytest.raises(environments.EnvironmentRegistryError, match="recipe"):
             project.environments.verify_current_portable(portable_id)
@@ -511,14 +532,14 @@ def test_same_lock_verifies_two_different_platform_specific_installations(
         portable_id = _legacy_recipe(project, spec)
         original_platform = project.platforms.opening_id
         original_observed = project.environments.opening_id
-        project.catalog.record_environment_realization(original_observed, portable_id)
+        _legacy_edge(project, original_observed, portable_id)
 
     state.update(torch="2.14.1", os="Linux")
     with Project.open(directory) as project:
         assert project.platforms.opening_id != original_platform
         assert project.environments.opening_id != portable_id  # new, unverified inventory
         second = project.environments.opening_id
-        project.catalog.record_environment_realization(second, portable_id)
+        _legacy_edge(project, second, portable_id)
         assert second != original_observed
         assert not project.environments.equivalent_executor_identities(second, original_observed)
         assert project.environments.get(portable_id)["verification_level"] == "not_verified"
