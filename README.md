@@ -245,6 +245,17 @@ result = outputs["output"]
 
 `project.translate(...)` always returns a mapping from output label to Artifact, including for single-output translators.
 
+For a linked GeCo workspace with the version-1 frozen geometry export API, replay a retained geometry on new keyed text without fitting:
+
+```python
+frozen = workspace.export_geometry("count")
+features = project.translate(frozen, new_documents, alias="confirmatory_count")["output"]
+# Supply the resulting matrices to a frozen predictor in its source_specs order.
+```
+
+The linked text field is used for new inputs. Local fitted geometry state is retained as a trusted joblib asset; external TeAL geometries require the owning project and a supported frozen text-to-matrix Pipeline. Historical sentence encoders without a verified immutable fitted model revision cannot be exported; no replacement model is selected. Local replay defaults to CPU, and compatible pinned sentence encoders accept an explicit execution device. Cross-interpreter delegation of this translator is not supported by the existing secondary execution pilot.
+
+
 Translators span preprocessing, linguistic processing, representations, statistical models, and custom operations. Browse the built-in classes by task (some appear in more than one family):
 
 <details>
