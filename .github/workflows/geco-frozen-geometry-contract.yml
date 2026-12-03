@@ -1,0 +1,54 @@
+name: Frozen GeCo geometry contract
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/text_analysis_lab/translators/geco_frozen_geometry.py"
+      - "tests/test_geco_frozen_geometry.py"
+      - ".github/workflows/geco-frozen-geometry-contract.yml"
+  workflow_dispatch:
+    inputs:
+      geco_revision:
+        description: Exact GeCo commit SHA (defaults to the validated v1 export candidate)
+        required: false
+        type: string
+        default: "dcc40d588cb69e3d0af0a2fe77569c83c3741759"
+
+permissions:
+  contents: read
+
+jobs:
+  frozen-geometry-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GECO_REVISION: ${{ inputs.geco_revision || 'dcc40d588cb69e3d0af0a2fe77569c83c3741759' }}
+      TEAL_REQUIRE_GECO_GEOMETRY_V1: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: candidate-teal
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: zacthinks/GeCo
+          ref: ${{ env.GECO_REVISION }}
+          path: candidate-geco
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.2.0
+      - name: Install exact candidate trees
+        run: |
+          [[ "$GECO_REVISION" =~ ^[0-9a-fA-F]{40}$ ]]
+          test "$(git -C candidate-geco rev-parse HEAD)" = "$GECO_REVISION"
+          git -C candidate-teal rev-parse HEAD
+          uv python install 3.11
+          uv venv --python 3.11
+          uv pip install ./candidate-teal ./candidate-geco pytest==8.4.2
+      - name: Verify retained geometry contract (no model downloads)
+        working-directory: candidate-teal
+        run: ../.venv/bin/python -m pytest tests/test_geco_frozen_geometry.py -q -rs
