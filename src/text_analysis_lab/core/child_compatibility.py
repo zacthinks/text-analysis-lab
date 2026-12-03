@@ -30,15 +30,21 @@ EXECUTION_CONTRACT = {
     "geco_launch": 1,
     "observed_attribution": 1,
 }
-_LEGACY_PILOT = "693018b19b7279f7520b16ed093b8ddf93f22b254042b4b170c2167c629d4d6f"
+# Git installations may use LF or CRLF checkout bytes.
+_LEGACY_PILOTS = {
+    "693018b19b7279f7520b16ed093b8ddf93f22b254042b4b170c2167c629d4d6f",
+    "afc8fafd7e62ceb758fc3c45c388a3cfd9bb93d0be8b375e7ff34873a13d0f2b",
+}
 LEGACY_RELEASES = {
     "0.13.0": (
         "8a2fcc7e0e22708cce36e58a2d21e6ff801ac59c",
         "4fff284d224be2e33786417db5f659ba32d67bda20d135e9d433f138b0937290",
+        "740334b2b7c4de0dd654810399b1beb27002a0c44474b4fa9d9e29d87dc58881",
     ),
     "0.14.0": (
         "f532afd2d11c6cce91c2c8ebe4a67b55172f4186",
         "2ff0fd085561f011bafb5f23b7b8dce1f019fce7aa2e6edfccfe4fe72b55ad86",
+        "9629e95e1ff27820e7d5fcdcdf3f07f566d6d6004a24f863cba1b313e60e20bf",
     ),
 }
 
@@ -47,7 +53,9 @@ def source_digest_valid(value: Any) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
 
 
-def check_contract(payload: Mapping[str, Any], actual: Mapping[str, Any]) -> bool:
+def check_contract(
+    payload: Mapping[str, Any], actual: Mapping[str, Any], *, operation: str = "translate",
+) -> bool:
     """Return True for a known historical child, False for a modern contract.
 
     Legacy compatibility uses the child's released implementation evidence,
@@ -59,16 +67,25 @@ def check_contract(payload: Mapping[str, Any], actual: Mapping[str, Any]) -> boo
         raise ChildCompatibilityError("Invalid secondary protocol implementation/source digest.")
     if "execution_contract" in payload:
         contract = payload["execution_contract"]
+        required = {"catalog", "observed_attribution"}
+        if operation == "geco":
+            required.add("geco_launch")
+        elif operation in {"translate", "resume"}:
+            required.add("text_length")
+            if operation == "resume":
+                required.add("checkpoint")
+        else:
+            raise ChildCompatibilityError("Unsupported secondary operation capability.")
         if (not isinstance(contract, dict)
-                or set(contract) != set(EXECUTION_CONTRACT)
-                or any(type(contract[key]) is not int or contract[key] != value
-                       for key, value in EXECUTION_CONTRACT.items())):
+                or not required.issubset(contract)
+                or any(type(contract[key]) is not int or contract[key] != EXECUTION_CONTRACT[key]
+                       for key in required)):
             raise ChildCompatibilityError("Incompatible secondary execution capability/persistence contract.")
         return False
     version = actual["teal"]["version"]
     release = LEGACY_RELEASES.get(version)
     origins = [row for row in actual["distributions"] if row["name"] == "text-analysis-lab"]
-    if (release is not None and digest == _LEGACY_PILOT
+    if (release is not None and digest in _LEGACY_PILOTS
             and origins and all(row.get("vcs_commit") in {None, release[0]} for row in origins)):
         return True
     raise ChildCompatibilityError(
@@ -95,16 +112,18 @@ def _catalog_shape(connection: sqlite3.Connection) -> dict[str, Any]:
                 tuple(item)[1:] for item in connection.execute(f"PRAGMA index_xinfo({index})")
             )))
         shape[name] = (columns, foreign, sorted(indexes, key=repr))
-    return {"tables": shape, "triggers": list(connection.execute(
+    return {"tables": shape, "triggers": [tuple(row) for row in connection.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='trigger' ORDER BY name"
-    ))}
+    )]}
 
 
 def verify_persistence(project: Any, selected: str, *, legacy: bool, resume: bool = False) -> None:
     """Read-only preflight before a child can open authoritative project state."""
+    manifest = json.loads(project.storage.manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("storage_version") != "0.1":
+        raise ChildCompatibilityError("Incompatible TeAL project storage schema for selected child.")
     if not legacy:
-        # Modern builds explicitly implement the same versioned persistence
-        # and observed-attribution contract, including their normal migrations.
+        # The modern capability contract covers this storage format and catalog.
         return
     # Released children can automatically adopt a portable recipe on opening.
     # Even a historical association that may not match today is not permission
@@ -122,9 +141,6 @@ def verify_persistence(project: Any, selected: str, *, legacy: bool, resume: boo
             "Historical child checkpoint compatibility is not established; "
             "resume with a verified child supporting the current checkpoint contract."
         )
-    manifest = json.loads(project.storage.manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("storage_version") != "0.1":
-        raise ChildCompatibilityError("Incompatible TeAL project storage schema for historical child.")
     # The released catalog and integrated catalog have the same required SQL
     # shape. Compare against a fresh catalog, never run DDL on the project.
     from text_analysis_lab.core.catalog import ProjectCatalog
