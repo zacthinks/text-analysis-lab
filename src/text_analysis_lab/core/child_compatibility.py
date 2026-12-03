@@ -117,7 +117,10 @@ def _catalog_shape(connection: sqlite3.Connection) -> dict[str, Any]:
     )]}
 
 
-def verify_persistence(project: Any, selected: str, *, legacy: bool, resume: bool = False) -> None:
+def verify_persistence(
+    project: Any, selected: str, *, legacy: bool, resume: bool = False,
+    operation_id: str | None = None,
+) -> None:
     """Read-only preflight before a child can open authoritative project state."""
     manifest = json.loads(project.storage.manifest_path.read_text(encoding="utf-8"))
     if manifest.get("storage_version") != "0.1":
@@ -134,13 +137,36 @@ def verify_persistence(project: Any, selected: str, *, legacy: bool, resume: boo
             "select a child implementing observed-only attribution before writing."
         )
     if resume:
-        # Historical implementations predate the nullable-attempt safety
-        # contract. Do not authorize legacy checkpoint continuation merely
-        # because the old wire protocol and catalog happen to match.
-        raise ChildCompatibilityError(
-            "Historical child checkpoint compatibility is not established; "
-            "resume with a verified child supporting the current checkpoint contract."
-        )
+        # Only a checkpoint created under this exact observed historical
+        # executor is eligible. Never ask an old child to interpret the newer
+        # NULL-provenance or portable-equivalence safety semantics.
+        if operation_id is None:
+            raise ChildCompatibilityError("Missing historical checkpoint operation ID.")
+        row = project.catalog.get_operation(operation_id)
+        attempts = project.catalog.list_execution_attempts(operation_id)
+        descriptor = json.loads(project.storage.operation_descriptor_path(operation_id).read_text(
+            encoding="utf-8"
+        ))
+        if (
+            row["environment_id"] != selected
+            or row["platform_id"] is None
+            or row["operation_type"] != "translate"
+            or not attempts
+            or any(a["environment_id"] != selected or a["platform_id"] is None for a in attempts)
+            or descriptor.get("environment_id") != selected
+            or descriptor.get("platform_id") != row["platform_id"]
+            or descriptor.get("coordinator_request_id") != row["coordinator_request_id"]
+            or descriptor.get("translator_class") != {
+                "module": "text_analysis_lab.translators.text_length", "qualname": "TextLength",
+            }
+        ):
+            raise ChildCompatibilityError(
+                "Historical child checkpoint requires known, matching observed executor "
+                "and attempt provenance; use a verified modern child for other recovery."
+            )
+        # The released child still owns all normal frozen-operator, checkpoint,
+        # writer and exclusive-operation validation and the parent's completed
+        # attempt/request correlation checks remain mandatory.
     # The released catalog and integrated catalog have the same required SQL
     # shape. Compare against a fresh catalog, never run DDL on the project.
     from text_analysis_lab.core.catalog import ProjectCatalog
