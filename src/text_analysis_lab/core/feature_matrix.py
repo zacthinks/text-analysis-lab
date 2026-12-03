@@ -36,6 +36,7 @@ def feature_matrix(
     memo: str | None = None,
     alias: Any = None,
     overwrite: bool = False,
+    require_valid_environment: bool = True,
     **params: Any,
 ) -> Mapping[str, Any]:
     """Create an ordinary matrix artifact with an opt-in computed-data provider."""
@@ -64,6 +65,9 @@ def feature_matrix(
     alias_plan = prepare_alias_plan(project, (label,), alias, overwrite=overwrite)
     if alias_plan is not None and alias_plan.reuse:
         return reused_outputs(project, alias_plan)
+    project.environments.check_local_validity(
+        require_valid_environment=require_valid_environment,
+    )
 
     if translator.operator_id is None:
         translator.fit_source(source, batch_size=size)
