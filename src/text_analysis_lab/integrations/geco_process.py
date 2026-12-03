@@ -265,12 +265,12 @@ def launch(
     # the child can open the authoritative project or workspace.
     probe_evidence: dict[str, Any] = {}
     executable = _verified_executable(
-        project, environment, isolated=True, probe_evidence=probe_evidence,
+        project, environment, isolated=True, probe_evidence=probe_evidence, operation="geco",
     )
     capability = _preflight_geco(project, name, executable, focus=focus)
     if "execution_contract" not in probe_evidence:
-        expected = LEGACY_RELEASES[probe_evidence["teal_version"]][1]
-        if capability["source_digest"] != expected:
+        expected = LEGACY_RELEASES[probe_evidence["teal_version"]][1:]
+        if capability["source_digest"] not in expected:
             raise GeCoLaunchError("Unsupported historical GeCo launch implementation/source.")
     temp = tempfile.TemporaryDirectory(prefix="teal-geco-")
     directory = Path(temp.name)
@@ -334,7 +334,7 @@ def launch(
             raise GeCoLaunchError("Unexpected GeCo child status.")
         if record.get("source_digest") != capability["source_digest"]:
             raise GeCoLaunchError("GeCo child launch implementation changed after preflight.")
-        _check_probe(project, environment, record["probe"])
+        _check_probe(project, environment, record["probe"], operation="geco")
         if record["probe"] != probe_evidence:
             raise GeCoLaunchError("GeCo child probe evidence changed after preflight.")
         url = record.get("url")
@@ -402,6 +402,11 @@ def _child_main() -> int:
         selected = record["environment"]
         # R1's probe is returned and independently checked by the parent.
         probe = _probe_payload()
+        project.environments.verify_observed_executor(
+            selected, probe["observation"], probe["environment_id"],
+        )
+        if not project.environments.is_current_interpreter(selected):
+            raise GeCoLaunchError("Selected environment does not match the child's opening interpreter.")
         _load_geometric_coder()  # Check current public GeCo integration capabilities.
         linked = project.geco.open(record["workspace"])
         assert_port_available(record["host"], record["port"])
