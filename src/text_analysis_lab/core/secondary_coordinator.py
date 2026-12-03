@@ -156,9 +156,16 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
     else:
         raise SecondaryCoordinatorError("Unsupported secondary environment kind.")
 
-    current = project.environments.get(project.environments.opening_id)["observation"]
+    # The parent can be degenerate for reasons unrelated to TeAL. Keep the
+    # existing same-version/pilot protocol gate without requiring a parent row.
+    current_id = project.environments.opening_id
+    current_version = (
+        project.environments.get(current_id)["observation"]["teal"]["version"]
+        if current_id is not None
+        else metadata.version("text-analysis-lab")
+    )
     if (payload["teal_version"] != actual["teal"]["version"]
-            or payload["teal_version"] != current["teal"]["version"]
+            or payload["teal_version"] != current_version
             or payload["teal_version"] != target["teal"]["version"]):
         raise SecondaryCoordinatorError(
             "Incompatible TeAL distribution version in secondary interpreter."
