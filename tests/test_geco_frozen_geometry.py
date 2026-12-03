@@ -219,6 +219,8 @@ def test_native_geco_v1_contract(tmp_path, monkeypatch):
             raise
         pytest.skip("Installed GeCo does not expose the version 1 frozen geometry API")
 
+    from geometric_coder.exceptions import ConfigurationError
+
     revision = "a" * 40
     snapshot = tmp_path / revision
     snapshot.mkdir()
@@ -249,7 +251,9 @@ def test_native_geco_v1_contract(tmp_path, monkeypatch):
                     "legacy": SentenceTransformerGeometry("example/model")},
     )
     try:
-        coder.close()
+        close = getattr(coder, "close", None)
+        if callable(close):
+            close()
         coder = GeometricCoder.open(tmp_path / "native")
         native_before = coder.geometries()
         root = tmp_path / "teal"
@@ -276,9 +280,26 @@ def test_native_geco_v1_contract(tmp_path, monkeypatch):
                 replay = restored.translate(TEXTS)["values"]
                 np.testing.assert_allclose(replay.toarray() if sparse.issparse(replay) else replay,
                                            expected.toarray() if sparse.issparse(expected) else expected)
-            with pytest.raises(Exception, match="immutable fitted model revision"):
+            with pytest.raises(ConfigurationError, match="immutable fitted model revision"):
                 linked.export_geometry("legacy")
         assert coder.geometries() == native_before
         assert downloads and all(call == ("example/model", revision) for call in downloads)
     finally:
-        coder.close()
+        close = getattr(coder, "close", None)
+        if callable(close):
+            close()
+
+
+def test_selected_secondary_interpreter_rejects_geometry_before_execution(tmp_path, monkeypatch):
+    from text_analysis_lab.core.secondary_coordinator import SecondaryCoordinatorError
+
+    with teal.Project.create(tmp_path / "geometry", name="geometry") as project:
+        docs = project.register_external(pd.DataFrame({"id": range(len(TEXTS)), "text": TEXTS}),
+                                         primary_key="id", data_fields="text")
+        op = _translator(_exports()[0])
+        monkeypatch.setattr(type(project.environments), "resolve", lambda self, value: "other")
+        monkeypatch.setattr(type(project.environments), "is_current_interpreter",
+                            lambda self, selected: False)
+        with pytest.raises(SecondaryCoordinatorError, match="TextLength"):
+            project.translate(op, docs, environment="other")
+        assert op.operator_id is None
