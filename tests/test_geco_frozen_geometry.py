@@ -203,3 +203,82 @@ def test_old_geco_has_actionable_error():
         object(), None)
     with pytest.raises(GeCoIntegrationError, match="Update GeCo"):
         linked.export_geometry("count")
+
+
+def test_native_geco_v1_contract(tmp_path, monkeypatch):
+    """Execute the real versioned GeCo payloads (no downloaded model weights)."""
+    import os
+    import sys
+    try:
+        from geometric_coder import (
+            CountGeometry, FrozenGeometryExport, GeometricCoder,
+            SentenceTransformerGeometry, SVDGeometry, ViewSpec,
+        )
+    except ImportError:
+        if os.environ.get("TEAL_REQUIRE_GECO_GEOMETRY_V1") == "1":
+            raise
+        pytest.skip("Installed GeCo does not expose the version 1 frozen geometry API")
+
+    revision = "a" * 40
+    snapshot = tmp_path / revision
+    snapshot.mkdir()
+    downloads = []
+
+    def download(*, repo_id, revision):
+        downloads.append((repo_id, revision))
+        return str(snapshot)
+
+    class Encoder:
+        def __init__(self, model, *, device=None, local_files_only=False):
+            if model == str(snapshot):
+                assert local_files_only
+            assert device in (None, "cpu")
+
+        def encode(self, texts, **kwargs):
+            return np.asarray([[len(t), t.count("a"), t.count("b")] for t in texts], dtype=np.float32)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=download))
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=Encoder))
+    monkeypatch.setattr(SentenceTransformerGeometry, "default_view", ViewSpec("pca"))
+    frame = pd.DataFrame({"id": [9, 2, 7, 3, 8, 1], "text": TEXTS})
+    count = CountGeometry(lemmatize=False, weighting="tfidf")
+    coder = GeometricCoder.create(
+        project_dir=tmp_path / "native", data=frame, keys=["id"], text="text",
+        geometries={"count": count, "svd": SVDGeometry(count, n_components=2),
+                    "pinned": SentenceTransformerGeometry("example/model", revision=revision),
+                    "legacy": SentenceTransformerGeometry("example/model")},
+    )
+    try:
+        coder.close()
+        coder = GeometricCoder.open(tmp_path / "native")
+        native_before = coder.geometries()
+        root = tmp_path / "teal"
+        with teal.Project.create(root, name="geometry") as project:
+            docs = project.register_external(frame, primary_key="id", data_fields="text")
+            linked = LinkedGeCoWorkspace(
+                SimpleNamespace(project=project),
+                {"name": "native", "workspace_path": "native",
+                 "documents_artifact_id": docs.artifact_id, "text_field": "text"},
+                coder, None,
+            )
+            for name in ("count", "svd", "pinned"):
+                actual = coder.export_geometry(name)
+                assert isinstance(actual, FrozenGeometryExport)
+                expected = actual.transform_texts(TEXTS, device="cpu")
+                translator = linked.export_geometry(name)
+                out = project.translate(translator, docs, batch_size=2, alias=name)["output"]
+                matrix = out.get_matrix()
+                assert sparse.issparse(matrix) == actual.matrix_sparse
+                np.testing.assert_allclose(matrix.toarray() if sparse.issparse(matrix) else matrix,
+                                           expected.toarray() if sparse.issparse(expected) else expected,
+                                           rtol=1e-6, atol=1e-7)
+                restored = project.get_operator(translator.operator_id)
+                replay = restored.translate(TEXTS)["values"]
+                np.testing.assert_allclose(replay.toarray() if sparse.issparse(replay) else replay,
+                                           expected.toarray() if sparse.issparse(expected) else expected)
+            with pytest.raises(Exception, match="immutable fitted model revision"):
+                linked.export_geometry("legacy")
+        assert coder.geometries() == native_before
+        assert downloads and all(call == ("example/model", revision) for call in downloads)
+    finally:
+        coder.close()
