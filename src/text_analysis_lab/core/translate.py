@@ -28,6 +28,7 @@ from text_analysis_lab.core.execution_ownership import exclusive_operation_execu
 from text_analysis_lab.core.idempotence import (
     AliasPlan,
     AliasSpec,
+    aliases_present_for_reuse,
     finalize_alias_plan,
     prepare_alias_plan,
     reused_outputs,
@@ -444,8 +445,8 @@ def translate(
     reuse_only = (
         require_valid_environment is True
         and project.environments.opening_id is None
-        and alias is not None
         and not overwrite
+        and aliases_present_for_reuse(project, alias)
     )
     if not reuse_only:
         project.environments.check_local_validity(
