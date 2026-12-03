@@ -243,16 +243,27 @@ def validate_manifest(manifest: Any, *, python: str, commit: str, extras: list[s
 
 
 def _specification(request: dict[str, Any], parsed_lock: dict[str, Any]) -> dict[str, Any]:
+    version = request["teal_version"]
+    if version is None:
+        # An explicit immutable source does not depend on parent metadata.
+        # Its own locked version is verified against the selected Git commit.
+        versions = [
+            row.get("version") for row in parsed_lock.get("package", [])
+            if isinstance(row, dict) and row.get("name") == "text-analysis-lab"
+        ]
+        if len(versions) != 1 or not isinstance(versions[0], str):
+            raise EnvironmentRegistryError("Cannot determine TeAL version from selected immutable source lock.")
+        version = versions[0]
     manifest = validate_manifest(
         {"schema": PROFILE_SCHEMA, "uv_lock": parsed_lock},
         python=request["python"], commit=request["teal_commit"],
-        extras=request["teal_extras"], teal_version=request["teal_version"],
+        extras=request["teal_extras"], teal_version=version,
     )
     return {
         "schema_version": OBSERVATION_SCHEMA_VERSION,
         "kind": "portable_locked",
         "python": {"implementation": "cpython", "version": request["python"]},
-        "teal": {"version": request["teal_version"],
+        "teal": {"version": version,
                  "source": {"vcs": "git", "commit": request["teal_commit"]}},
         "extras": request["teal_extras"],
         "lock": {"kind": LOCK_KIND, "manifest": manifest,
@@ -473,8 +484,6 @@ def _verify_cached(registry: Any, target: Path, environment_id: str,
                    spec: dict[str, Any]) -> dict[str, Any]:
     marker = _read_marker(target, environment_id)
     request = _request_for(spec)
-    if managed._local_source_commit() != request["teal_commit"]:
-        raise managed.ManagedEnvironmentError("Parent TeAL source commit is incompatible.")
     observed, gpu_state = managed._verify(target, request, managed._uv())
     if fingerprint_observation(observed) != marker["observed_fingerprint"]:
         raise managed.ManagedEnvironmentError("Portable installation inventory drifted.")
@@ -492,8 +501,6 @@ def create_from_specification(registry: Any, recipe: dict[str, Any] | str) -> di
     # This digest is never returned as or registered as an executor.
     environment_id = "env_" + fingerprint_observation(spec)
     request = _request_for(spec)
-    if request["teal_commit"] != managed._local_source_commit():
-        raise managed.ManagedEnvironmentError("R1 requires the current immutable TeAL source commit.")
     uv = managed._uv()
     target = _cache_target(environment_id)
     lock_file = target.parent / "locks" / (target.name + ".lock")

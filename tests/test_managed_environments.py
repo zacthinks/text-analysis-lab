@@ -56,7 +56,6 @@ def test_plan_has_no_install_side_effects(parent_source, monkeypatch):
     {"python": "3.10.16"},
     {"python": "3.11.15.1"},
     {"teal": "v0.12.2"},
-    {"teal": "b" * 40},
     {"teal_extras": ["unknown"]},
     {"gpu": "yes"},
 ])
@@ -786,10 +785,10 @@ def test_torch_accelerator_tensor_failure_triggers_error_not_silent_cpu(
     assert devices == ["cpu"]
 
 
-def test_discovery_rejects_old_parent_source_commit_even_if_r1_digest_matches(
+def test_discovery_verifies_old_cache_against_its_own_source_commit(
     parent_source, tmp_path, monkeypatch,
 ):
-    """The parent commit check is independent of R1's narrow module digest."""
+    """Changing the parent revision must not invalidate an unchanged child."""
     from text_analysis_lab import Project
 
     monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(tmp_path / "managed"))
@@ -816,7 +815,8 @@ def test_discovery_rejects_old_parent_source_commit_even_if_r1_digest_matches(
     }
     probes = []
 
-    def unchanged_r1_probe(*args):
+    def unchanged_r1_probe(directory, request, uv):
+        assert request["teal_commit"] == COMMIT
         probes.append(True)
         return observation, {"status": "not_applicable", "backend": None, "reason": None}
 
@@ -827,12 +827,40 @@ def test_discovery_rejects_old_parent_source_commit_even_if_r1_digest_matches(
     monkeypatch.setattr(managed, "_local_source_commit", lambda: "b" * 40)
     with Project.open(tmp_path / "project") as reopened:
         assert identity not in reopened.environments._interpreter_bindings
-        with pytest.raises(
-            ManagedEnvironmentError, match="failed re-verification",
-        ) as exc:
-            reopened.environments.bound_interpreter(identity)
-        assert "source commit" in str(exc.value.__cause__)
-        assert identity not in reopened.environments._interpreter_bindings
-    # The child's same-version software and narrow R1 source digest still
-    # match the stored installation, but parent revision is now different.
-    assert len(probes) == 1
+        assert reopened.environments.bound_interpreter(identity).is_file()
+        assert identity in reopened.environments._interpreter_bindings
+    # Both creation and automatic rediscovery verified the selected cache.
+    assert len(probes) == 2
+
+
+def test_plan_explicit_source_does_not_require_parent_metadata(parent_source, monkeypatch):
+    def unavailable():
+        raise ManagedEnvironmentError("parent source unavailable")
+
+    monkeypatch.setattr(managed, "_local_source_commit", unavailable)
+    selected = managed.plan(teal="b" * 40, teal_extras=["geco"])
+    assert selected["teal_commit"] == "b" * 40
+    assert selected["teal_version"] is None
+    assert selected["teal_extras"] == ["geco"]
+
+
+def test_managed_probe_verifies_selected_source_and_version_not_parent(
+    parent_source, tmp_path, monkeypatch,
+):
+    executable = tmp_path / "python"
+    executable.touch()
+    observation = {
+        "schema_version": 2, "kind": "observed_unlocked",
+        "python": {"implementation": "cpython", "version": "3.11.15"},
+        "teal": {"version": "0.13.0"},
+        "distributions": [{"name": "text-analysis-lab", "version": "0.13.0",
+                           "vcs": "git", "vcs_commit": "b" * 40}],
+    }
+    monkeypatch.setattr(managed, "_run_command", lambda *a, **kw: json.dumps(observation))
+    request = {"python": "3.11.15", "teal_commit": "b" * 40,
+               "teal_version": "0.13.0", "teal_extras": [], "gpu": False}
+    assert managed._probe(executable, request)["teal"]["version"] == "0.13.0"
+    with pytest.raises(ManagedEnvironmentError, match="immutable Git revision"):
+        managed._probe(executable, {**request, "teal_commit": "c" * 40})
+    with pytest.raises(ManagedEnvironmentError, match="distribution version"):
+        managed._probe(executable, {**request, "teal_version": "0.14.0"})

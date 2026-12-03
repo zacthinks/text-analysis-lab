@@ -1,0 +1,35 @@
+name: Pinned cross-version GeCo acceptance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - refactor/environment-manager-v2
+    paths:
+      - 'tests/test_cross_version_geco_real_acceptance.py'
+      - '.github/workflows/pinned-cross-version-geco.yml'
+      - 'src/text_analysis_lab/core/**'
+      - 'src/text_analysis_lab/integrations/**'
+
+jobs:
+  pinned-geco:
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'refactor/env-v2-cross-version'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - run: uv python install 3.11
+      - run: uv venv --python 3.11
+      - name: Install candidate and pinned parent GeCo
+        run: uv pip install --torch-backend cpu -e ".[geco]" "geometric-coder==0.16.0" "pytest==8.4.2"
+      - name: Historical managed child launch
+        env:
+          TEAL_REAL_CROSS_VERSION: "1"
+        run: uv run --no-sync pytest tests/test_cross_version_geco_real_acceptance.py --acceptance -m acceptance -q -rs

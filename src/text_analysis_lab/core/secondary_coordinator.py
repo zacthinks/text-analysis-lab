@@ -23,9 +23,13 @@ from text_analysis_lab.core.environments import (
     EnvironmentRegistryError,
     fingerprint_observation,
     normalize_environment,
+    normalize_observed,
     observe_environment,
 )
 from text_analysis_lab.core.errors import OperatorError
+from text_analysis_lab.core.child_compatibility import (
+    EXECUTION_CONTRACT, ChildCompatibilityError, check_contract, verify_persistence,
+)
 
 if TYPE_CHECKING:
     from text_analysis_lab.core.project import Project
@@ -80,12 +84,7 @@ def _version(message: Mapping[str, Any]) -> None:
 
 
 def _pilot_code_digest() -> str:
-    """Require the code actually implementing this narrow protocol to match.
-
-    TeAL distribution versions alone can hide locally modified installations.
-    This is a conservative R1 pilot compatibility check, not a hash of the
-    parent's scientific dependencies or a generic package-verification scheme.
-    """
+    """Report implementation evidence for diagnostics and historical adapters."""
     digest = hashlib.sha256()
     for name in (
         "text_analysis_lab.core.secondary_coordinator",
@@ -115,21 +114,24 @@ def _probe_payload() -> dict[str, Any]:
         "environment_id": "env_" + fingerprint_observation(observation),
         "observation": observation,
         "pilot_code_sha256": _pilot_code_digest(),
+        "execution_contract": dict(EXECUTION_CONTRACT),
         "teal_version": metadata.version("text-analysis-lab"),
         "observation_schema_version": observation["schema_version"],
         "python_version": list(sys.version_info[:3]),
     }
 
 
-def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> None:
-    _keys(
-        payload,
-        {
+def _check_probe(
+    project: Project, selected: str, payload: dict[str, Any], *, operation: str = "translate",
+) -> bool:
+    expected = {
             "protocol_version", "kind", "environment_id", "observation",
             "pilot_code_sha256", "teal_version",
             "observation_schema_version", "python_version",
-        },
-    )
+    }
+    if "execution_contract" in payload:
+        expected.add("execution_contract")
+    _keys(payload, expected)
     _version(payload)
     if payload["kind"] != "probe":
         raise SecondaryCoordinatorError("Child returned an unexpected probe response.")
@@ -139,19 +141,10 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
     )
     target = project.environments.get(selected)["observation"]
 
-    # The parent can be degenerate for reasons unrelated to TeAL. Keep the
-    # existing same-version/pilot protocol gate without requiring a parent row.
-    current_id = project.environments.opening_id
-    current_version = (
-        project.environments.get(current_id)["observation"]["teal"]["version"]
-        if current_id is not None
-        else metadata.version("text-analysis-lab")
-    )
     if (payload["teal_version"] != actual["teal"]["version"]
-            or payload["teal_version"] != current_version
             or payload["teal_version"] != target["teal"]["version"]):
         raise SecondaryCoordinatorError(
-            "Incompatible TeAL distribution version in secondary interpreter."
+            "TeAL distribution version disagrees with the selected installed inventory."
         )
     if (payload["observation_schema_version"] != actual["schema_version"]
             or target["schema_version"] != actual["schema_version"]):
@@ -164,12 +157,30 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
         or ".".join(map(str, py)) != actual["python"]["version"]
     ):
         raise SecondaryCoordinatorError("Secondary interpreter has incompatible Python version.")
-    if (not isinstance(payload["pilot_code_sha256"], str)
-            or payload["pilot_code_sha256"] != _pilot_code_digest()):
-        raise SecondaryCoordinatorError(
-            "Incompatible TeAL secondary protocol implementation/source; "
-            "matching package versions alone are insufficient."
-        )
+    try:
+        return check_contract(payload, actual, operation=operation)
+    except ChildCompatibilityError as exc:
+        raise SecondaryCoordinatorError(str(exc)) from exc
+
+
+
+def _interpreter_context(executable: Path, isolated: bool) -> tuple[list[str], dict[str, str] | None]:
+    # Use the same isolation and import context for protocol, independent
+    # metadata observation and actual execution. Explicit manual bindings
+    # retain their existing non-isolated execution behavior unless requested.
+    cache_root = executable.parent.parent
+    isolated = isolated or any(
+        (cache_root / marker).is_file()
+        for marker in ("managed.json", "external.json", "portable.json")
+    )
+    args = [str(executable)]
+    if isolated:
+        args.append("-I")
+    env = (
+        {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
+        if isolated else None
+    )
+    return args, env
 
 
 def _run(
@@ -180,28 +191,13 @@ def _run(
     timeout: float | None = None,
     isolated: bool = False,
 ) -> tuple[int, dict[str, Any] | None, str]:
-    # A published uv-managed child must use its own site-packages rather than
-    # import the parent's editable TeAL or dependencies through PYTHONPATH.
-    # Older manually bound R1 fixture interpreters retain their original
-    # dependency-sharing behavior.
-    cache_root = executable.parent.parent
-    managed = (
-        (cache_root / "managed.json").is_file()
-        or (cache_root / "external.json").is_file()
-    )
-    isolated = isolated or managed
-    args = [str(executable)]
-    if isolated:
-        args.append("-I")
+    args, env = _interpreter_context(executable, isolated)
     args.extend(["-m", "text_analysis_lab.core.secondary_coordinator", action])
     try:
         result = subprocess.run(
             args, input=None if data is None else _json(data), text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-            env=(
-                {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-                if isolated else None
-            ),
+            env=env,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -216,8 +212,55 @@ def _run(
         return result.returncode, None, result.stderr[-2000:]
 
 
+def _verify_legacy_installed_metadata(
+    project: Project, selected: str, executable: Path,
+    payload: dict[str, Any], *, isolated: bool,
+) -> None:
+    """Independently check raw metadata with the parent's strict observer.
+
+    The legacy protocol projection can omit malformed direct-origin evidence.
+    Do not authorize a legacy writer from its self-reported observation alone.
+    Execute the shared stdlib script, not an import of the child's old parser.
+    The -c wrapper preserves the non-isolated cwd/PYTHONPATH context of -m
+    rather than adding the parent's source directory to the child's sys.path.
+    """
+    args, env = _interpreter_context(executable, isolated)
+    args.extend([
+        "-c", "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')",
+        str(Path(__file__).with_name("environment_metadata.py").resolve()),
+    ])
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=60, env=env, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise SecondaryCoordinatorError(
+            "Unable to independently verify historical child installed metadata."
+        ) from exc
+    if result.returncode != 0:
+        raise SecondaryCoordinatorError(
+            "Historical child installed metadata verification failed "
+            f"(exit={result.returncode}): {result.stderr[-2000:]}"
+        )
+    try:
+        strict = project.environments.verify_observed_executor(
+            selected, _read_json(result.stdout.strip()), payload["environment_id"],
+        )
+        legacy = normalize_observed(payload["observation"])
+    except (EnvironmentRegistryError, SecondaryCoordinatorError) as exc:
+        raise SecondaryCoordinatorError(
+            f"Historical child installed metadata verification failed: {exc}"
+        ) from exc
+    if strict != legacy:
+        raise SecondaryCoordinatorError(
+            "Historical child strict installed metadata disagrees with its protocol observation."
+        )
+
+
 def _verified_executable(
     project: Project, selected: str, *, isolated: bool = False,
+    resume: bool = False, probe_evidence: dict[str, Any] | None = None,
+    operation: str = "translate", operation_id: str | None = None,
 ) -> Path:
     executable = project.environments.bound_interpreter(selected)
     exit_code, payload, stderr = _run(
@@ -228,7 +271,15 @@ def _verified_executable(
             f"Bound Python interpreter could not import or probe compatible TeAL "
             f"(exit={exit_code}): {stderr}"
         )
-    _check_probe(project, selected, payload)
+    legacy = _check_probe(project, selected, payload, operation="resume" if resume else operation)
+    if legacy:
+        _verify_legacy_installed_metadata(project, selected, executable, payload, isolated=isolated)
+    try:
+        verify_persistence(project, selected, legacy=legacy, resume=resume, operation_id=operation_id)
+    except ChildCompatibilityError as exc:
+        raise SecondaryCoordinatorError(str(exc)) from exc
+    if probe_evidence is not None:
+        probe_evidence.update(payload)
     return executable
 
 
@@ -500,7 +551,10 @@ def _delegate(
     *, expected_operation_id: str | None = None, legacy_resume: bool = False,
 ) -> Mapping[str, Any]:
     _validate_request(message)
-    executable = _verified_executable(project, selected)
+    executable = _verified_executable(
+        project, selected, resume=message["kind"] == "resume",
+        operation_id=expected_operation_id,
+    )
     request_id = message["request_id"]
     try:
         exit_code, response, stderr = _run(executable, "--run", message)

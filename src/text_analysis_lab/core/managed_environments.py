@@ -27,12 +27,7 @@ from text_analysis_lab.core.environments import (
     normalize_observed,
     register_observed,
 )
-from text_analysis_lab.core.secondary_coordinator import (
-    PROTOCOL_VERSION,
-    SecondaryCoordinatorError,
-    _pilot_code_digest,
-    _run,
-)
+from text_analysis_lab.core.child_compatibility import LEGACY_RELEASES
 
 _SOURCE = "https://github.com/zacthinks/text-analysis-lab.git"
 _COMMIT = re.compile(r"^[a-f0-9]{40}$")
@@ -169,30 +164,40 @@ def _normalized_request(
             raise ManagedEnvironmentError(f"Invalid TeAL extra name {raw!r}.")
         extras.append(name)
     extras = sorted(set(extras))
-    available = {
-        re.sub(r"[-_.]+", "-", name.lower())
-        for name in (metadata.metadata("text-analysis-lab").get_all("Provides-Extra") or [])
-    }
-    unknown = sorted(set(extras) - available)
-    if unknown:
-        raise ManagedEnvironmentError(f"Unknown TeAL extras: {', '.join(unknown)}.")
+    # Explicit immutable source selection is independent of the parent's
+    # install (which may itself be degenerate). Resolve the installed version
+    # and available extras from the selected source, not the requesting build.
+    version = None
+    current_source = teal is None
     if teal is None:
         teal = _local_source_commit()
+        version = metadata.version("text-analysis-lab")
+    elif isinstance(teal, str) and _COMMIT.fullmatch(teal):
+        # Preserve existing request keys for released immutable revisions.
+        version = next((v for v, entry in LEGACY_RELEASES.items() if entry[0] == teal), None)
+        try:
+            if teal == _local_source_commit():
+                version = metadata.version("text-analysis-lab")
+                current_source = True
+        except (ManagedEnvironmentError, metadata.PackageNotFoundError):
+            pass
     if not isinstance(teal, str) or not _COMMIT.fullmatch(teal):
         raise ManagedEnvironmentError(
             "teal must be a 40-character Git commit; version-only references "
             "and moving branches are not reproducible."
         )
-    if teal != _local_source_commit():
-        raise ManagedEnvironmentError(
-            "The R2 pilot requires the current parent TeAL source commit; "
-            "different immutable revisions are not yet supported."
-        )
-    # A mismatched child will be rejected by the actual R1 source probe.
+    if current_source:
+        available = {
+            re.sub(r"[-_.]+", "-", name.lower())
+            for name in (metadata.metadata("text-analysis-lab").get_all("Provides-Extra") or [])
+        }
+        unknown = sorted(set(extras) - available)
+        if unknown:
+            raise ManagedEnvironmentError(f"Unknown TeAL extras: {', '.join(unknown)}.")
     return {
         "python": python,
         "teal_commit": teal,
-        "teal_version": metadata.version("text-analysis-lab"),
+        "teal_version": version,
         "teal_extras": extras,
         "gpu": gpu,
     }
@@ -269,34 +274,46 @@ def _interpreter(directory: Path) -> Path:
 def _probe(executable: Path, request: dict[str, Any]) -> dict[str, Any]:
     if not executable.is_file():
         raise ManagedEnvironmentError("Managed interpreter is missing.")
+    # Inventory verification does not import the installed TeAL or require
+    # a particular execution protocol. An incompatible but valid installation
+    # remains inspectable; the operation/launch gate checks its capabilities.
+    output = _run_command(
+        [str(executable), "-I", str(Path(__file__).with_name("environment_metadata.py"))],
+        timeout=120,
+    )
     try:
-        exit_code, payload, stderr = _run(executable, "--probe", timeout=120, isolated=True)
-    except SecondaryCoordinatorError as exc:
-        raise ManagedEnvironmentError("Managed TeAL child probe could not complete.") from exc
-    if exit_code or payload is None:
-        raise ManagedEnvironmentError(f"Managed TeAL child probe failed: {stderr[-500:]}")
-    if payload.get("protocol_version") != PROTOCOL_VERSION:
-        raise ManagedEnvironmentError("Managed TeAL has an incompatible R1 protocol.")
-    if payload.get("pilot_code_sha256") != _pilot_code_digest():
-        raise ManagedEnvironmentError("Managed TeAL source differs from the parent R1 implementation.")
-    try:
-        observed = normalize_observed(payload["observation"])
+        observed = normalize_observed(json.loads(output.splitlines()[-1]))
     except InvalidEnvironmentError as exc:
         raise ManagedEnvironmentError(f"Cannot verify managed installed inventory: {exc}") from exc
-    if observed["kind"] != "observed_unlocked":
-        raise ManagedEnvironmentError("Managed TeAL did not report installed software.")
-    if payload.get("environment_id") != "env_" + fingerprint_observation(observed):
-        raise ManagedEnvironmentError("Managed TeAL claimed identity differs from observed inventory.")
+    except (ValueError, IndexError, KeyError, TypeError) as exc:
+        raise ManagedEnvironmentError("Cannot verify managed installed inventory.") from exc
     if observed["python"]["version"] != request["python"]:
         raise ManagedEnvironmentError("Managed Python patch differs from the requested version.")
-    if observed["teal"]["version"] != request["teal_version"]:
-        raise ManagedEnvironmentError("Managed TeAL distribution version differs from the parent.")
-    teal_dist = next(
-        (row for row in observed["distributions"] if row["name"] == "text-analysis-lab"),
-        None,
-    )
-    if teal_dist is None or teal_dist.get("vcs_commit") != request["teal_commit"]:
+    if (request["teal_version"] is not None
+            and observed["teal"]["version"] != request["teal_version"]):
+        raise ManagedEnvironmentError("Managed TeAL distribution version disagrees with the selected source/request.")
+    teal_dists = [row for row in observed["distributions"] if row["name"] == "text-analysis-lab"]
+    if not teal_dists or any(
+        row.get("vcs") != "git" or row.get("vcs_commit") != request["teal_commit"]
+        for row in teal_dists
+    ):
         raise ManagedEnvironmentError("Managed TeAL immutable Git revision was not verified.")
+    if request["teal_extras"]:
+        raw = _run_command([
+            str(executable), "-I", "-c",
+            "import json; from importlib.metadata import metadata; "
+            "print(json.dumps(metadata('text-analysis-lab').get_all('Provides-Extra') or []))",
+        ], timeout=60)
+        try:
+            extras = json.loads(raw.splitlines()[-1])
+            if not isinstance(extras, list) or not all(isinstance(item, str) for item in extras):
+                raise ValueError("invalid extras metadata")
+            available = {re.sub(r"[-_.]+", "-", item.lower()) for item in extras}
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ManagedEnvironmentError("Cannot verify selected TeAL extras.") from exc
+        unknown = set(request["teal_extras"]) - available
+        if unknown:
+            raise ManagedEnvironmentError(f"Selected TeAL source has no extras: {sorted(unknown)!r}.")
     return observed
 
 
@@ -396,8 +413,8 @@ def _read_cache_manifest(target: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             or _PYTHON.fullmatch(request["python"]) is None
             or not isinstance(request["teal_commit"], str)
             or _COMMIT.fullmatch(request["teal_commit"]) is None
-            or not isinstance(request["teal_version"], str)
-            or not request["teal_version"]
+            or (request["teal_version"] is not None
+                and (not isinstance(request["teal_version"], str) or not request["teal_version"]))
             or not isinstance(request["teal_extras"], list)
             or any(not isinstance(x, str) or _EXTRA.fullmatch(x) is None
                    for x in request["teal_extras"])
@@ -448,7 +465,6 @@ def find_cached_interpreter(environment_id: str) -> Path | None:
     first_valid: Path | None = None
     first_failure: Exception | None = None
     failures = 0
-    current_commit: str | None = None
     # The request key describes installation preferences. Different keys
     # can legitimately produce the exact same observed software identity.
     # Use lexical request-key order, never filesystem enumeration order.
@@ -469,15 +485,6 @@ def find_cached_interpreter(environment_id: str) -> Path | None:
         try:
             with _request_lock(root / "locks" / (target.name + ".lock")):
                 request, _ = _read_cache_manifest(target)
-                if current_commit is None:
-                    # The R1 source digest intentionally covers only the pilot.
-                    # Independently enforce R2's stronger same-immutable-TeAL-
-                    # commit rule on rediscovery, even when those bytes match.
-                    current_commit = _local_source_commit()
-                if request["teal_commit"] != current_commit:
-                    raise ManagedEnvironmentError(
-                        "Managed TeAL source commit differs from the current parent."
-                    )
                 observed, _ = _verified_cache(target, request, _uv())
                 if fingerprint_observation(observed) != environment_id[4:]:
                     raise ManagedEnvironmentError("Managed installed inventory differs from selected identity.")
@@ -622,7 +629,7 @@ def create(
             "teal_version": observed["teal"]["version"],
             "teal_source": {"vcs": "git", "commit": request["teal_commit"]},
             "teal_extras": request["teal_extras"],
-            "verification_level": "observed_inventory_and_r1_source_match",
+            "verification_level": "observed_inventory_and_selected_source",
             "readiness": "verified_local",
             "gpu": gpu_state,
             "reused": reused,
