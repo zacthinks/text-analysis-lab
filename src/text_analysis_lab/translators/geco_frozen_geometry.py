@@ -77,6 +77,7 @@ class GeCoFrozenGeometry(BaseTranslator):
         self, export: Any = None, *, text_field: str = "text",
         workspace_name: str, project_id: str,
         external_columns: Sequence[str] | None = None,
+        external_project_created_at: str | None = None,
         _state: Mapping[str, Any] | None = None,
         operator_id: str | None = None,
     ) -> None:
@@ -105,6 +106,7 @@ class GeCoFrozenGeometry(BaseTranslator):
             "descriptor": descriptor, "text_field": text_field,
             "workspace_name": workspace_name, "project_id": project_id,
             "columns": columns,
+            "external_project_created_at": external_project_created_at,
         }))
         self._export = None if kind == "external" else export
 
@@ -150,7 +152,10 @@ class GeCoFrozenGeometry(BaseTranslator):
             return
         self._pipeline = None
         self._project = None
-        if project.project_id != self._state["project_id"]:
+        created_at = json.loads(project.storage.manifest_path.read_text(encoding="utf-8"))["project"].get("created_at")
+        if (project.project_id != self._state["project_id"]
+                or not self._state.get("external_project_created_at")
+                or created_at != self._state["external_project_created_at"]):
             raise OperatorError("External geometry requires its original TeAL project.")
         descriptor = self._state["descriptor"]
         ref = descriptor["external_ref"]
@@ -161,6 +166,8 @@ class GeCoFrozenGeometry(BaseTranslator):
         try:
             start = project.get_artifact(ref["text_artifact_id"])
             end = project.get_artifact(ref["artifact_id"])
+            if (start.artifact_id != ref["text_artifact_id"] or end.artifact_id != ref["artifact_id"]):
+                raise OperatorError("External geometry references must identify retained artifact IDs, not aliases.")
             if start.artifact_type.value != "table" or end.artifact_type.value != (
                 "sparse_matrix" if descriptor["matrix_sparse"] else "dense_matrix"
             ) or list(end.get_data_columns()) != self._state["columns"]:
@@ -221,6 +228,9 @@ class GeCoFrozenGeometry(BaseTranslator):
             if self._pipeline is None or self._project is None:
                 raise OperatorError("External geometry must be prepared in its owning TeAL project.")
             result = self._pipeline.translate(values, project=self._project, device=selected)["output"]
+            if isinstance(result, Mapping) and "columns" in result:
+                if list(result["columns"]) != self._state["columns"]:
+                    raise ArtifactError("External geometry returned a different ordered feature schema.")
             matrix = result["values"] if isinstance(result, Mapping) else result
         else:
             if self._export is None:
