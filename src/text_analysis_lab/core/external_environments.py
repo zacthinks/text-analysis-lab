@@ -22,67 +22,16 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from text_analysis_lab.core import managed_environments as managed
 from text_analysis_lab.core.environments import (
-    OBSERVATION_SCHEMA_VERSION,
-    _canonical_json,
     fingerprint_observation,
-    normalize_environment,
     normalize_observed,
     register_observed,
 )
 
 _MAX_SPEC_BYTES = 8_000_000
 _PYTHON = re.compile(r"^\d+\.\d+\.\d+$")
-# The probe intentionally uses only Python's standard library: TeAL need not
-# exist in the child. It mirrors core.environments._distribution_record.
-_OBSERVATION_PROBE = r"""
-import importlib.metadata as metadata
-import json
-import platform
-import re
-import sys
-from urllib.parse import urlsplit
-records = []
-for dist in metadata.distributions():
-    name = str(dist.metadata.get('Name') or '').strip()
-    version = str(dist.version or '').strip()
-    if not name or not version:
-        raise RuntimeError('Installed distribution has no name/version')
-    row = {'name': re.sub(r'[-_.]+', '-', name).lower(), 'version': version}
-    raw = dist.read_text('direct_url.json')
-    if raw is not None:
-        direct = json.loads(raw)
-        if not isinstance(direct, dict):
-            raise RuntimeError('Malformed installed distribution origin')
-        row['direct_install'] = True
-        if isinstance(direct.get('dir_info'), dict):
-            row['editable'] = bool(direct['dir_info'].get('editable', False))
-        vcs = direct.get('vcs_info')
-        if isinstance(vcs, dict):
-            if vcs.get('vcs') in ('git', 'hg', 'svn', 'bzr'):
-                row['vcs'] = vcs['vcs']
-            commit = vcs.get('commit_id')
-            if isinstance(commit, str) and re.fullmatch(r'[a-fA-F0-9]{7,64}', commit):
-                row['vcs_commit'] = commit.lower()
-        archive = direct.get('archive_info')
-        if isinstance(archive, dict) and isinstance(archive.get('hashes'), dict):
-            digest = archive['hashes'].get('sha256')
-            if isinstance(digest, str) and re.fullmatch(r'[a-fA-F0-9]{64}', digest):
-                row['archive_sha256'] = digest.lower()
-        origin = direct.get('url')
-        if isinstance(origin, str) and urlsplit(origin).scheme == 'file':
-            row['local_install'] = True
-    records.append(row)
-try:
-    teal = metadata.version('text-analysis-lab')
-except metadata.PackageNotFoundError:
-    teal = '0+unknown'
-print(json.dumps({
-    'schema_version': 2, 'kind': 'observed_unlocked',
-    'python': {'implementation': sys.implementation.name,
-               'version': platform.python_version()},
-    'teal': {'version': teal}, 'distributions': records,
-}, sort_keys=True))
-"""
+# Execute the shared stdlib metadata reader directly, without importing or
+# injecting TeAL or packaging into the selected external interpreter.
+_OBSERVATION_PROBE = Path(__file__).with_name("environment_metadata.py")
 
 
 def _bytes(path: Path) -> bytes:
@@ -213,7 +162,7 @@ def plan_from_file(
 
 def _probe(executable: Path, python: str | None) -> dict[str, Any]:
     output = managed._run_command(
-        [str(executable), "-I", "-c", _OBSERVATION_PROBE], timeout=120,
+        [str(executable), "-I", str(_OBSERVATION_PROBE)], timeout=120,
     )
     try:
         observed = normalize_observed(json.loads(output.splitlines()[-1]))

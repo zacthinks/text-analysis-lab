@@ -24,6 +24,9 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from text_analysis_lab.core.errors import TeALError
+from text_analysis_lab.core.environment_metadata import (
+    MetadataObservationError, _distribution_label, distribution_record,
+)
 
 if TYPE_CHECKING:
     from text_analysis_lab.core.catalog import ProjectCatalog
@@ -74,143 +77,15 @@ def _canonical_json(value: dict[str, Any]) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-def _distribution_label(dist: metadata.Distribution) -> str:
-    """Local diagnostic label, without the host-specific directory path."""
-    basename = getattr(getattr(dist, "_path", None), "name", None)
-    return repr(basename) if isinstance(basename, str) else "<unknown distribution>"
-
-
 def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
-    location = getattr(dist, "_path", None)
-    if isinstance(location, Path) and location.name.endswith(".dist-info"):
-        try:
-            (location / "METADATA").read_text(encoding="utf-8")
-        except FileNotFoundError:
-            raise InvalidEnvironmentError("missing METADATA") from None
-        except (OSError, UnicodeError):
-            raise InvalidEnvironmentError("unreadable METADATA") from None
     try:
-        name = str(dist.metadata.get("Name") or "").strip()
-        try:
-            version = str(dist.version or "").strip()
-        except KeyError:
-            # The importlib_metadata backport raises for an absent Version;
-            # the stdlib implementation may return None. Diagnose both alike
-            # without retaining the exception's potentially host-specific path.
-            version = ""
-    except (OSError, UnicodeError, TypeError, AttributeError):
-        raise InvalidEnvironmentError("unreadable distribution metadata") from None
-    if not name or not version:
-        missing = " and ".join(
-            field for field, value in (("Name", name), ("Version", version)) if not value
-        )
-        raise InvalidEnvironmentError(f"missing {missing}")
-    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?", name):
-        raise InvalidEnvironmentError("invalid distribution Name")
+        record = distribution_record(dist)
+    except MetadataObservationError as exc:
+        raise InvalidEnvironmentError(str(exc)) from None
     try:
-        Version(version)
+        Version(record["version"])
     except InvalidVersion:
         raise InvalidEnvironmentError("invalid distribution Version") from None
-    record: dict[str, Any] = {
-        "name": _NAME_SEPARATOR.sub("-", name).lower(),
-        "version": version,
-    }
-    try:
-        if isinstance(location, Path) and location.is_dir():
-            try:
-                direct_text = (location / "direct_url.json").read_text(encoding="utf-8")
-            except FileNotFoundError:
-                direct_text = None
-        else:
-            direct_text = dist.read_text("direct_url.json")
-    except (OSError, UnicodeError):
-        raise InvalidEnvironmentError("unreadable direct_url.json") from None
-    if direct_text is None:
-        return record
-    try:
-        direct = json.loads(direct_text)
-        if not isinstance(direct, dict):
-            raise ValueError("expected object")
-    except (ValueError, TypeError):
-        raise InvalidEnvironmentError("malformed direct_url.json (expected JSON object)") from None
-    origin = direct.get("url")
-    if not isinstance(origin, str) or not origin:
-        raise InvalidEnvironmentError("direct_url.json has missing or invalid url")
-    try:
-        scheme = urlsplit(origin).scheme
-    except ValueError:
-        raise InvalidEnvironmentError("direct_url.json has malformed url") from None
-    if not scheme or any(ord(char) < 32 for char in origin):
-        raise InvalidEnvironmentError("direct_url.json has malformed url")
-    if scheme in {"http", "https", "ssh", "git"} and not urlsplit(origin).hostname:
-        raise InvalidEnvironmentError("direct_url.json has missing URL host")
-    origin_fields = ("dir_info", "vcs_info", "archive_info")
-    present = [field for field in origin_fields if field in direct]
-    if len(present) != 1:
-        raise InvalidEnvironmentError(
-            "direct_url.json requires exactly one of dir_info, vcs_info or archive_info"
-        )
-    field = present[0]
-    if not isinstance(direct[field], dict):
-        raise InvalidEnvironmentError(f"direct_url.json has invalid {field}")
-    if "subdirectory" in direct and (
-        not isinstance(direct["subdirectory"], str) or not direct["subdirectory"]
-    ):
-        raise InvalidEnvironmentError("direct_url.json has invalid subdirectory")
-
-    # Never copy direct_url.url: it can contain tokens, credentials, or host paths.
-    record["direct_install"] = True
-    dir_info = direct.get("dir_info")
-    if isinstance(dir_info, dict):
-        if scheme != "file":
-            raise InvalidEnvironmentError("direct_url.json directory origin requires a file URL")
-        editable = dir_info.get("editable", False)
-        if type(editable) is not bool:
-            raise InvalidEnvironmentError("direct_url.json has invalid editable flag")
-        record["editable"] = editable
-    vcs_info = direct.get("vcs_info")
-    if isinstance(vcs_info, dict):
-        vcs_type = vcs_info.get("vcs")
-        commit = vcs_info.get("commit_id")
-        if not isinstance(vcs_type, str) or vcs_type not in {"git", "hg", "svn", "bzr"}:
-            raise InvalidEnvironmentError("direct_url.json has missing or unsupported VCS")
-        if not isinstance(commit, str) or not commit.strip():
-            raise InvalidEnvironmentError("direct_url.json has missing or invalid commit ID")
-        if "requested_revision" in vcs_info and (
-            not isinstance(vcs_info["requested_revision"], str)
-            or not vcs_info["requested_revision"]
-        ):
-            raise InvalidEnvironmentError("direct_url.json has invalid requested revision")
-        record["vcs"] = vcs_type
-        if vcs_type in {"git", "hg"} and not _SAFE_COMMIT.fullmatch(commit):
-            raise InvalidEnvironmentError("direct_url.json has malformed VCS commit ID")
-        if _SAFE_COMMIT.fullmatch(commit):
-            record["vcs_commit"] = commit.lower()
-    archive_info = direct.get("archive_info")
-    if isinstance(archive_info, dict):
-        if "hash" in archive_info:
-            legacy_hash = archive_info["hash"]
-            if not isinstance(legacy_hash, str) or not re.fullmatch(
-                r"[a-zA-Z0-9_-]+=[a-fA-F0-9]+", legacy_hash
-            ):
-                raise InvalidEnvironmentError("direct_url.json has malformed archive hash")
-            if legacy_hash.startswith("sha256=") and len(legacy_hash.split("=", 1)[1]) != 64:
-                raise InvalidEnvironmentError("direct_url.json has malformed SHA-256")
-        hashes = archive_info.get("hashes")
-        if "hashes" in archive_info and not isinstance(hashes, dict):
-            raise InvalidEnvironmentError("direct_url.json has invalid archive hashes")
-        if isinstance(hashes, dict):
-            if any(not isinstance(value, str) or not value for value in hashes.values()):
-                raise InvalidEnvironmentError("direct_url.json has invalid archive hash")
-            if "sha256" in hashes:
-                if not re.fullmatch(r"[a-fA-F0-9]{64}", hashes["sha256"]):
-                    raise InvalidEnvironmentError("direct_url.json has malformed SHA-256")
-                record["archive_sha256"] = hashes["sha256"].lower()
-
-    # A file:// origin indicates a local installation; do not store or inspect
-    # the host-specific path, which is not portable project identity.
-    if scheme == "file":
-        record["local_install"] = True
     return record
 
 
@@ -287,9 +162,15 @@ def _installed_distributions() -> list[dict[str, Any]]:
         if _DISTRIBUTION_CACHE is None or _DISTRIBUTION_CACHE[0] != signature:
             records = []
             problems = []
+            by_name = {}
             for dist in metadata.distributions():
                 try:
-                    records.append(_distribution_record(dist))
+                    record = _distribution_record(dist)
+                    previous = by_name.get(record["name"])
+                    if previous is not None and previous[0] != record:
+                        problems.append(f"{_distribution_label(dist)} conflicts with {previous[1]}: ambiguous installed metadata")
+                    by_name[record["name"]] = (record, _distribution_label(dist))
+                    records.append(record)
                 except InvalidEnvironmentError as exc:
                     problems.append(f"{_distribution_label(dist)}: {exc}")
             if problems:

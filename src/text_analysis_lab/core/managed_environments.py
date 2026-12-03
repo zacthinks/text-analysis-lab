@@ -23,7 +23,6 @@ from typing import Any, Iterator
 from text_analysis_lab.core.environments import (
     EnvironmentRegistryError,
     fingerprint_observation,
-    normalize_environment,
     normalize_observed,
     register_observed,
 )
