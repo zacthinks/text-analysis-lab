@@ -238,9 +238,13 @@ def test_historical_child_executes_fresh_textlength_with_actual_provenance(histo
         parent_id = project.environments.opening_id
         assert parent_id != old["id"]
         result = project.translate(
-            TextLength(text_field="text"), source, environment=old["id"],
+            TextLength({"text": "words"}), source, environment=old["id"],
             alias="historical_child_length",
         )["output"]
+        frame = result.query(data_columns=False, metadata_columns=["text_words"],
+                             metadata_mode="local", form="table")
+        assert frame["text_words"].tolist() == [3, 3, 2, 2]
+        assert result.descriptor["lineage"]["basis_artifact_ids"] == [old["source"]]
         operation = project.catalog.get_operation(result.descriptor["operation_id"])
         assert operation["environment_id"] == old["id"]
         attempts = project.catalog.list_execution_attempts(operation["operation_id"])
@@ -249,7 +253,7 @@ def test_historical_child_executes_fresh_textlength_with_actual_provenance(histo
         assert attempts[-1]["platform_id"] == operation["platform_id"]
         assert operation["coordinator_request_id"] == attempts[-1]["coordinator_request_id"]
         reused = project.translate(
-            TextLength(text_field="text"), source, environment=old["id"],
+            TextLength({"text": "words"}), source, environment=old["id"],
             alias="historical_child_length",
         )["output"]
         assert reused.artifact_id == result.artifact_id
