@@ -134,8 +134,10 @@ def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
         scheme = urlsplit(origin).scheme
     except ValueError:
         raise InvalidEnvironmentError("direct_url.json has malformed url") from None
-    if not scheme:
+    if not scheme or any(ord(char) < 32 for char in origin):
         raise InvalidEnvironmentError("direct_url.json has malformed url")
+    if scheme in {"http", "https", "ssh", "git"} and not urlsplit(origin).hostname:
+        raise InvalidEnvironmentError("direct_url.json has missing URL host")
     for field in ("dir_info", "vcs_info", "archive_info"):
         if field in direct and not isinstance(direct[field], dict):
             raise InvalidEnvironmentError(f"direct_url.json has invalid {field}")
@@ -144,20 +146,35 @@ def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
     record["direct_install"] = True
     dir_info = direct.get("dir_info")
     if isinstance(dir_info, dict):
-        record["editable"] = bool(dir_info.get("editable", False))
+        editable = dir_info.get("editable", False)
+        if type(editable) is not bool:
+            raise InvalidEnvironmentError("direct_url.json has invalid editable flag")
+        record["editable"] = editable
     vcs_info = direct.get("vcs_info")
     if isinstance(vcs_info, dict):
-        vcs_type = str(vcs_info.get("vcs", ""))
+        vcs_type = vcs_info.get("vcs")
+        commit = vcs_info.get("commit_id")
+        if not isinstance(vcs_type, str) or not vcs_type:
+            raise InvalidEnvironmentError("direct_url.json has missing or invalid VCS")
+        if not isinstance(commit, str) or not commit:
+            raise InvalidEnvironmentError("direct_url.json has missing or invalid commit ID")
         if vcs_type in {"git", "hg", "svn", "bzr"}:
             record["vcs"] = vcs_type
-        commit = str(vcs_info.get("commit_id", ""))
+        if vcs_type in {"git", "hg"} and not _SAFE_COMMIT.fullmatch(commit):
+            raise InvalidEnvironmentError("direct_url.json has malformed VCS commit ID")
         if _SAFE_COMMIT.fullmatch(commit):
             record["vcs_commit"] = commit.lower()
     archive_info = direct.get("archive_info")
     if isinstance(archive_info, dict):
         hashes = archive_info.get("hashes")
-        if isinstance(hashes, dict) and isinstance(hashes.get("sha256"), str):
-            if re.fullmatch(r"[a-fA-F0-9]{64}", hashes["sha256"]):
+        if "hashes" in archive_info and not isinstance(hashes, dict):
+            raise InvalidEnvironmentError("direct_url.json has invalid archive hashes")
+        if isinstance(hashes, dict):
+            if any(not isinstance(value, str) or not value for value in hashes.values()):
+                raise InvalidEnvironmentError("direct_url.json has invalid archive hash")
+            if "sha256" in hashes:
+                if not re.fullmatch(r"[a-fA-F0-9]{64}", hashes["sha256"]):
+                    raise InvalidEnvironmentError("direct_url.json has malformed SHA-256")
                 record["archive_sha256"] = hashes["sha256"].lower()
 
     # A file:// origin indicates a local installation; do not store or inspect
@@ -199,7 +216,14 @@ def _distribution_metadata_signature() -> tuple[Any, ...]:
                 if not child.name.endswith((".dist-info", ".egg-info")):
                     continue
                 directory = Path(child.path)
-                info = directory.stat()
+                try:
+                    info = directory.stat()
+                except OSError:
+                    raise InvalidEnvironmentError(
+                        f"{child.name!r}: installed metadata location is unreadable. "
+                        "Inspect or repair the affected installation; no environment "
+                        "fingerprint can be recorded."
+                    ) from None
                 files = []
                 if child.is_dir():
                     for name in ("METADATA", "PKG-INFO", "direct_url.json"):
@@ -208,6 +232,12 @@ def _distribution_metadata_signature() -> tuple[Any, ...]:
                             files.append((name, part.st_mtime_ns, part.st_ctime_ns, part.st_size))
                         except FileNotFoundError:
                             files.append((name, None))
+                        except OSError:
+                            raise InvalidEnvironmentError(
+                                f"{child.name!r}: cannot inspect {name}. "
+                                "Inspect or repair the affected installation; no "
+                                "environment fingerprint can be recorded."
+                            ) from None
                 distributions.append(
                     (child.name, info.st_mtime_ns, info.st_ctime_ns,
                      info.st_size, tuple(files))
@@ -260,6 +290,11 @@ def observe_environment() -> dict[str, Any]:
             teal_version = metadata.version("text-analysis-lab")
         except metadata.PackageNotFoundError:
             teal_version = "0+unknown"
+        if not isinstance(teal_version, str) or not teal_version.strip():
+            raise InvalidEnvironmentError(
+                "Installed text-analysis-lab metadata has no Version; "
+                "repair the installation before recording software provenance."
+            )
         return {
             "schema_version": OBSERVATION_SCHEMA_VERSION,
             "kind": "observed_unlocked",
