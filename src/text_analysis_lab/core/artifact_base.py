@@ -726,14 +726,16 @@ class BaseArtifact(ABC):
             return str(created_by["operation_id"])
         return None
 
-    def resume(self) -> Any:
+    def resume(self, *, require_valid_environment: bool = True) -> Any:
         """Resume the operation that produced this artifact."""
         operation_id = self.operation_id
         if operation_id is None:
             raise ArtifactError(
                 f"Artifact {self.artifact_id} does not record a creating operation."
             )
-        return self.project.resume_operation(operation_id)
+        return self.project.resume_operation(
+            operation_id, require_valid_environment=require_valid_environment,
+        )
 
     # ------------------------------------------------------------------
     # Component availability and key/position lookup

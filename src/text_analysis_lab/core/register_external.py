@@ -249,6 +249,7 @@ def register_external(
         operator_id=operator_id,
         status="incomplete",
         environment_id=project.environments.opening_id,
+        platform_id=project.platforms.opening_id,
     )
     for source_label, artifact in resolved_sources.items():
         project.catalog.add_operation_source(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Iterable
@@ -417,6 +418,8 @@ class ProjectCatalog:
         The fingerprint uniqueness constraint handles overlapping Project.open()
         calls in different processes. Never update an existing observation.
         """
+        if json.loads(observation_json).get("kind") == "portable_locked":
+            raise ValueError("Cannot register a portable recipe as an observed environment.")
         environment_id = "env_" + fingerprint
         con = self.con
         try:
@@ -1026,19 +1029,8 @@ class ProjectCatalog:
             if cur.rowcount == 0:
                 raise KeyError(str(operation_id))
 
-    def record_environment_realization(
-        self, observed_environment_id: str, portable_environment_id: str,
-    ) -> None:
-        """Persist an explicitly verified portable-to-local software association."""
-        with self.con as con:
-            con.execute(
-                "INSERT OR IGNORE INTO environment_realizations "
-                "(observed_environment_id, portable_environment_id, verified_at) "
-                "VALUES (?, ?, ?)",
-                (observed_environment_id, portable_environment_id, utc_now_iso()),
-            )
-
     def portable_realizations_for(self, observed_environment_id: str) -> list[str]:
+        """Inspect historical associations only; never use for execution."""
         rows = self.con.execute(
             "SELECT portable_environment_id FROM environment_realizations "
             "WHERE observed_environment_id = ? ORDER BY portable_environment_id",
@@ -1088,8 +1080,16 @@ class ProjectCatalog:
             "SELECT * FROM project_platforms ORDER BY registered_at, rowid",
         ).fetchall())
 
-    def set_execution_context(self, environment_id: str, platform_id: str) -> None:
+    def _reject_recipe_executor(self, environment_id: str | None) -> None:
+        if environment_id is None:
+            return
+        row = self.get_environment(environment_id)
+        if row is not None and json.loads(row["observation_json"]).get("kind") == "portable_locked":
+            raise ValueError("Historical portable recipe cannot attribute a new execution.")
+
+    def set_execution_context(self, environment_id: str | None, platform_id: str) -> None:
         """A Project instance's actual local executor, used by operation registration."""
+        self._reject_recipe_executor(environment_id)
         self._execution_environment_id = environment_id
         self._execution_platform_id = platform_id
 
@@ -1110,6 +1110,7 @@ class ProjectCatalog:
         coordinator_request_id: str | None = None,
     ) -> None:
         """Register executor references, or NULL for historical/unknown records."""
+        self._reject_recipe_executor(environment_id)
         if environment_id is not None and platform_id is None:
             # All TeAL operation creators provide the current actual executor.
             # Keep raw catalog historical registrations NULL unless explicitly given.
@@ -1146,7 +1147,7 @@ class ProjectCatalog:
             )
 
     def begin_execution_attempt(
-        self, operation_id: str, *, environment_id: str, platform_id: str,
+        self, operation_id: str, *, environment_id: str | None, platform_id: str,
         coordinator_request_id: str | None = None, recover: bool = False,
     ) -> int:
         """Start execution under the *caller-held* exclusive operation lock.
@@ -1155,6 +1156,7 @@ class ProjectCatalog:
         coordinator acquired the cross-process operation lock. The database's
         partial unique index also prevents overlapping running attempts.
         """
+        self._reject_recipe_executor(environment_id)
         with self.con as con:
             existing = con.execute(
                 "SELECT status FROM operations WHERE operation_id = ?",

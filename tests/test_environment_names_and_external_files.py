@@ -674,3 +674,36 @@ def test_retained_lock_export_from_verified_cache(project, tmp_path, fake_extern
     )
     assert companion["relationship"] == "retained_original_lock"
     assert project.environments.create_from_file(exported)["environment_id"] == created["environment_id"]
+
+
+def test_external_probe_uses_strict_metadata_without_teal(tmp_path):
+    import subprocess
+    import sys
+    import venv
+    from text_analysis_lab.core import external_environments
+    from text_analysis_lab.core import managed_environments
+
+    target = tmp_path / "external-probe"
+    venv.EnvBuilder(with_pip=False).create(target)
+    executable = managed_environments._interpreter(target)
+    site = subprocess.check_output(
+        [str(executable), "-I", "-c", "import site; print(site.getsitepackages()[0])"],
+        text=True,
+    ).strip()
+    from pathlib import Path
+    dist = Path(site) / "probe_pkg-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: probe-pkg\nVersion: 1.0\n",
+        encoding="utf-8",
+    )
+    baseline = external_environments._probe(executable, None)
+    assert baseline["teal"]["version"] == "0+unknown"
+    assert {"name": "probe-pkg", "version": "1.0"} in baseline["distributions"]
+    bad = dist / "direct_url.json"
+    bad.write_text('{"url":"https://user:secret@example.org/pkg", "vcs_info":{}}', encoding="utf-8")
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="VCS|metadata") as error:
+        external_environments._probe(executable, None)
+    assert "secret" not in str(error.value)
+    bad.unlink()
+    assert external_environments._probe(executable, None) == baseline

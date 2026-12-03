@@ -1,4 +1,4 @@
-"""Portable observations and session-local defaults for Project Python environments.
+"""Actual software observations and session-local defaults for Project Python environments.
 
 Registry membership is historical; it does not imply a runnable interpreter.
 No machine-local executable path or installer state is stored in project data.
@@ -24,6 +24,9 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 from text_analysis_lab.core.errors import TeALError
+from text_analysis_lab.core.environment_metadata import (
+    MetadataObservationError, _distribution_label, distribution_record,
+)
 
 if TYPE_CHECKING:
     from text_analysis_lab.core.catalog import ProjectCatalog
@@ -35,6 +38,10 @@ _SAFE_COMMIT = re.compile(r"^[a-fA-F0-9]{7,64}$")
 
 class EnvironmentRegistryError(TeALError):
     """An interpreter observation or persisted registry record is invalid."""
+
+
+class InvalidEnvironmentError(EnvironmentRegistryError):
+    """Installed metadata cannot establish a complete software observation."""
 
 
 class EnvironmentNotFoundError(EnvironmentRegistryError, LookupError):
@@ -71,53 +78,14 @@ def _canonical_json(value: dict[str, Any]) -> str:
 
 
 def _distribution_record(dist: metadata.Distribution) -> dict[str, Any]:
-    name = str(dist.metadata.get("Name") or "").strip()
-    version = str(dist.version or "").strip()
-    if not name or not version:
-        raise EnvironmentRegistryError(
-            "Cannot fingerprint an installed distribution with missing name/version."
-        )
-    record: dict[str, Any] = {
-        "name": _NAME_SEPARATOR.sub("-", name).lower(),
-        "version": version,
-    }
-    direct_text = dist.read_text("direct_url.json")
-    if direct_text is None:
-        return record
     try:
-        direct = json.loads(direct_text)
-        if not isinstance(direct, dict):
-            raise ValueError("expected object")
-    except (ValueError, TypeError) as exc:
-        raise EnvironmentRegistryError(
-            f"Invalid direct_url.json for distribution {name!r}."
-        ) from exc
-
-    # Never copy direct_url.url: it can contain tokens, credentials, or host paths.
-    record["direct_install"] = True
-    dir_info = direct.get("dir_info")
-    if isinstance(dir_info, dict):
-        record["editable"] = bool(dir_info.get("editable", False))
-    vcs_info = direct.get("vcs_info")
-    if isinstance(vcs_info, dict):
-        vcs_type = str(vcs_info.get("vcs", ""))
-        if vcs_type in {"git", "hg", "svn", "bzr"}:
-            record["vcs"] = vcs_type
-        commit = str(vcs_info.get("commit_id", ""))
-        if _SAFE_COMMIT.fullmatch(commit):
-            record["vcs_commit"] = commit.lower()
-    archive_info = direct.get("archive_info")
-    if isinstance(archive_info, dict):
-        hashes = archive_info.get("hashes")
-        if isinstance(hashes, dict) and isinstance(hashes.get("sha256"), str):
-            if re.fullmatch(r"[a-fA-F0-9]{64}", hashes["sha256"]):
-                record["archive_sha256"] = hashes["sha256"].lower()
-
-    # A file:// origin indicates a local installation; do not store or inspect
-    # the host-specific path, which is not portable project identity.
-    origin = direct.get("url")
-    if isinstance(origin, str) and urlsplit(origin).scheme == "file":
-        record["local_install"] = True
+        record = distribution_record(dist)
+    except MetadataObservationError as exc:
+        raise InvalidEnvironmentError(str(exc)) from None
+    try:
+        Version(record["version"])
+    except InvalidVersion:
+        raise InvalidEnvironmentError("invalid distribution Version") from None
     return record
 
 
@@ -153,7 +121,14 @@ def _distribution_metadata_signature() -> tuple[Any, ...]:
                 if not child.name.endswith((".dist-info", ".egg-info")):
                     continue
                 directory = Path(child.path)
-                info = directory.stat()
+                try:
+                    info = directory.stat()
+                except OSError:
+                    raise InvalidEnvironmentError(
+                        f"{child.name!r}: installed metadata location is unreadable. "
+                        "Inspect or repair the affected installation; no environment "
+                        "fingerprint can be recorded."
+                    ) from None
                 files = []
                 if child.is_dir():
                     for name in ("METADATA", "PKG-INFO", "direct_url.json"):
@@ -162,6 +137,12 @@ def _distribution_metadata_signature() -> tuple[Any, ...]:
                             files.append((name, part.st_mtime_ns, part.st_ctime_ns, part.st_size))
                         except FileNotFoundError:
                             files.append((name, None))
+                        except OSError:
+                            raise InvalidEnvironmentError(
+                                f"{child.name!r}: cannot inspect {name}. "
+                                "Inspect or repair the affected installation; no "
+                                "environment fingerprint can be recorded."
+                            ) from None
                 distributions.append(
                     (child.name, info.st_mtime_ns, info.st_ctime_ns,
                      info.st_size, tuple(files))
@@ -179,11 +160,31 @@ def _installed_distributions() -> list[dict[str, Any]]:
     with _DISTRIBUTION_LOCK:
         signature = _distribution_metadata_signature()
         if _DISTRIBUTION_CACHE is None or _DISTRIBUTION_CACHE[0] != signature:
-            records = sorted(
-                (_distribution_record(dist) for dist in metadata.distributions()),
-                key=_canonical_json,
-            )
-            _DISTRIBUTION_CACHE = (signature, records)
+            records = []
+            problems = []
+            by_name = {}
+            for dist in metadata.distributions():
+                try:
+                    record = _distribution_record(dist)
+                    previous = by_name.get(record["name"])
+                    if previous is not None and previous[0]["version"] != record["version"]:
+                        problems.append(f"{_distribution_label(dist)} conflicts with {previous[1]}: ambiguous installed metadata")
+                    by_name[record["name"]] = (record, _distribution_label(dist))
+                    records.append(record)
+                except InvalidEnvironmentError as exc:
+                    problems.append(f"{_distribution_label(dist)}: {exc}")
+            if problems:
+                # Never cache or register a partial inventory.
+                raise InvalidEnvironmentError(
+                    "Cannot establish a complete software environment observation:\n"
+                    + "\n".join(sorted(set(problems)))
+                    + "\nInspect these installed metadata entries using the current "
+                    "interpreter and package manager; repair/reinstall the affected "
+                    "packages or recreate/select a valid Python environment. "
+                    "No software environment fingerprint can be recorded until "
+                    "the installed metadata is valid."
+                )
+            _DISTRIBUTION_CACHE = (signature, sorted(records, key=_canonical_json))
         return [record.copy() for record in _DISTRIBUTION_CACHE[1]]
 
 
@@ -196,12 +197,19 @@ def observe_environment() -> dict[str, Any]:
     """
     try:
         distributions = _installed_distributions()
-        try:
-            teal_version = metadata.version("text-analysis-lab")
-        except metadata.PackageNotFoundError:
-            teal_version = "0+unknown"
-        return {
+        teal_versions = {row["version"] for row in distributions
+                         if row["name"] == "text-analysis-lab"}
+        if len(teal_versions) > 1:
+            raise InvalidEnvironmentError("Conflicting installed TeAL versions; repair the installation.")
+        teal_version = next(iter(teal_versions), "0+unknown")
+        if not isinstance(teal_version, str) or not teal_version.strip():
+            raise InvalidEnvironmentError(
+                "Installed text-analysis-lab metadata has no Version; "
+                "repair the installation before recording software provenance."
+            )
+        return normalize_observed({
             "schema_version": OBSERVATION_SCHEMA_VERSION,
+            # Retain the released schema-2 wire token for stable hashes.
             "kind": "observed_unlocked",
             "python": {
                 "implementation": sys.implementation.name,
@@ -211,13 +219,16 @@ def observe_environment() -> dict[str, Any]:
                 "version": teal_version,
             },
             "distributions": distributions,
-        }
+        })
     except EnvironmentRegistryError:
         raise
-    except (OSError, ValueError, TypeError) as exc:
-        raise EnvironmentRegistryError(
-            "Unable to observe the opening Python environment."
-        ) from exc
+    except (OSError, ValueError, TypeError):
+        raise InvalidEnvironmentError(
+            "Unable to observe the Python environment: installed metadata could not "
+            "be read or parsed. Inspect the active interpreter and package installation; "
+            "repair the metadata or select a valid environment. No software "
+            "environment fingerprint can be recorded."
+        ) from None
 
 
 def _normalize_lock_manifest(value: Any, *, field: str | None = None) -> Any:
@@ -540,6 +551,51 @@ def fingerprint_observation(
         raise EnvironmentRegistryError("Software observation is not serializable.") from exc
 
 
+def normalize_observed(observation: dict[str, Any]) -> dict[str, Any]:
+    """Validate actual installed metadata, not a recipe.
+
+    Keep the released schema-2 hash encoding. All distribution records retain their historical multiplicity and origin
+    metadata. Same-version editable egg-info/dist-info pairs are valid evidence;
+    conflicting installed versions for a normalized name are ambiguous.
+    Historical decoding uses normalize_environment instead.
+    """
+    try:
+        result = normalize_environment(observation)
+        if result["kind"] != "observed_unlocked":
+            raise EnvironmentRegistryError("A recipe is not an installed software observation.")
+        _portable_name(result["python"]["implementation"], label="Python implementation")
+        _exact_python_version(result["python"]["version"])
+        by_name: dict[str, dict[str, Any]] = {}
+        for record in result["distributions"]:
+            name = _portable_name(record["name"], label="distribution name")
+            _portable_version(record["version"])
+            previous = by_name.get(name)
+            if previous is not None and previous["version"] != record["version"]:
+                raise EnvironmentRegistryError(
+                    f"Conflicting installed metadata for {name!r}; repair the installation."
+                )
+            by_name[name] = record
+        teal = by_name.get("text-analysis-lab")
+        if result["teal"]["version"] != (teal["version"] if teal else "0+unknown"):
+            raise EnvironmentRegistryError("TeAL version disagrees with installed distribution inventory.")
+        return result
+    except EnvironmentRegistryError as exc:
+        raise InvalidEnvironmentError(
+            f"Cannot establish a complete software environment observation: {exc} "
+            "Inspect or repair the installed metadata; no software fingerprint can be recorded."
+        ) from None
+
+
+def register_observed(catalog: ProjectCatalog, observation: dict[str, Any]) -> str:
+    """Register/reuse a validated installed inventory; never register a recipe."""
+    observed = normalize_observed(observation)
+    return catalog.register_environment(
+        fingerprint=fingerprint_observation(observed),
+        schema_version=observed["schema_version"],
+        observation_json=_canonical_json(observed),
+    )
+
+
 class EnvironmentRegistry:
     """Environment history and active default for one open Project instance.
 
@@ -553,26 +609,82 @@ class EnvironmentRegistry:
     Switching the default never switches the running Python interpreter.
     """
 
-    def __init__(self, catalog: ProjectCatalog) -> None:
+    def __init__(
+        self, catalog: ProjectCatalog, *, require_valid_environment: bool = True,
+    ) -> None:
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
         self._catalog = catalog
-        observed = normalize_environment(observe_environment())
-        fingerprint = fingerprint_observation(observed)
-        self._observed_id = catalog.register_environment(
-            fingerprint=fingerprint,
-            schema_version=OBSERVATION_SCHEMA_VERSION,
-            observation_json=_canonical_json(observed),
-        )
-        self._opening_id = self._observed_id
-        matching = [
-            candidate for candidate in catalog.portable_realizations_for(self._observed_id)
-            if self._matches_portable(candidate, observed)
-        ]
-        # Do not select one of several ambiguous matched portable specifications.
-        if len(matching) == 1:
-            self._opening_id = matching[0]
-        self._default_id = self._opening_id
-        # Machine-local, per-Project references; never written to SQLite.
+        self._opening_id: str | None = None
+        self._default_id: str | None = None
+        self._explicit_default = False
+        self._invalid_observation: InvalidEnvironmentError | None = None
         self._interpreter_bindings: dict[str, Path] = {}
+        self.refresh_local()
+        self.check_local_validity(require_valid_environment=require_valid_environment)
+
+    def refresh_local(self) -> None:
+        """Re-observe local metadata; never register an incomplete inventory."""
+        try:
+            observed = normalize_observed(observe_environment())
+        except InvalidEnvironmentError as exc:
+            self._invalid_observation = exc
+            self._opening_id = None
+            if not self._explicit_default:
+                self._default_id = None
+            self._sync_local_context()
+            return
+        self._invalid_observation = None
+        fingerprint = fingerprint_observation(observed)
+        if self._opening_id == "env_" + fingerprint:
+            return
+        self._opening_id = self.register_observed(observed)
+        if not self._explicit_default:
+            self._default_id = self._opening_id
+        self._sync_local_context()
+
+    def register_observed(self, observation: dict[str, Any]) -> str:
+        return register_observed(self._catalog, observation)
+
+    def verify_observed_executor(
+        self, selected_id: str, observed_payload: dict[str, Any], claimed_id: str,
+    ) -> dict[str, Any]:
+        """Verify the actual child independently of parent identity or recipe."""
+        selected = self._select_observed(selected_id)
+        actual = normalize_observed(observed_payload)
+        actual_id = "env_" + fingerprint_observation(actual)
+        if actual_id != claimed_id:
+            raise EnvironmentRegistryError("Child's claimed environment identity disagrees with its software inventory.")
+        if actual_id != selected["environment_id"] or actual != selected["observation"]:
+            raise EnvironmentRegistryError("Installed packages or Python changed in bound secondary interpreter.")
+        return actual
+
+    def _select_observed(self, environment_id: str) -> dict[str, Any]:
+        row = self.get(environment_id)
+        if row["observation"]["kind"] != "observed_unlocked":
+            raise EnvironmentRegistryError(
+                "Historical portable recipe is not an observed executor. "
+                "Install the recipe explicitly and select the resulting observed environment."
+            )
+        normalize_observed(row["observation"])
+        return row
+
+    def _sync_local_context(self) -> None:
+        platform_id = getattr(self._catalog, "_execution_platform_id", None)
+        if platform_id is not None:
+            self._catalog.set_execution_context(self._opening_id, platform_id)
+
+    def check_local_validity(self, *, require_valid_environment: bool = True) -> str | None:
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
+        if require_valid_environment and self._invalid_observation is not None:
+            raise InvalidEnvironmentError(
+                f"{self._invalid_observation}\n"
+                "To proceed explicitly without software environment provenance, "
+                "pass require_valid_environment=False to this invocation. "
+                "Opening and operation permissions are independent."
+            ) from None
+        return self._opening_id
 
     def plan(
         self, *, python: str | None = None, teal: str | None = None,
@@ -634,6 +746,7 @@ class EnvironmentRegistry:
         row = self._catalog.get_environment_by_name(key)
         if row is None:
             return None
+        self._select_observed(row["environment_id"])
         warnings.warn(
             f"Environment name {normalized!r} already exists; returning its registered "
             "environment without creating another. Choose a new name to create a "
@@ -671,113 +784,74 @@ class EnvironmentRegistry:
         teal_extras: list[str] | tuple[str, ...] | None = None,
         gpu: str | bool = False,
     ) -> dict[str, Any]:
-        """Resolve/register a content-addressed cross-platform uv software lock."""
+        """Resolve a portable installation recipe without registering an environment."""
         from text_analysis_lab.core.portable_locks import create_specification
         return create_specification(self, python=python, teal=teal,
                                     teal_extras=teal_extras, gpu=gpu)
 
-    def export_specification(self, environment_id: str, destination: str | Path) -> Path:
+    def export_specification(self, recipe: dict[str, Any] | str, destination: str | Path) -> Path:
         """Export a registered frozen specification without local cache paths."""
         from text_analysis_lab.core.portable_locks import export_specification
-        return export_specification(self, self.resolve(environment_id), destination)
+        return export_specification(self, recipe, destination)
 
-    def import_specification(self, source: str | Path) -> str:
-        """Validate and register a frozen specification without installing it."""
+    def import_specification(self, source: str | Path) -> dict[str, Any]:
+        """Validate and return a recipe without installing or registering it."""
         from text_analysis_lab.core.portable_locks import import_specification
         return import_specification(self, source)
 
-    def create_from_specification(self, environment_id: str) -> dict[str, Any]:
+    def create_from_specification(self, recipe: dict[str, Any] | str) -> dict[str, Any]:
         """Explicitly reconstruct and bind a verified realization of a portable lock."""
         from text_analysis_lab.core.portable_locks import create_from_specification
-        return create_from_specification(self, self.resolve(environment_id))
+        return create_from_specification(self, recipe)
 
     @property
-    def opening_id(self) -> str:
+    def opening_id(self) -> str | None:
         """Registered identity of the interpreter running this Project instance."""
         return self._opening_id
 
-    def same_verified_realization(
-        self, first: str, second: str, *, observed_id: str,
-    ) -> bool:
-        """Recognize ONLY a verified observed/portable pair for one installation.
-
-        Equality never means arbitrary portable specifications or two observed
-        inventories are interchangeable. The R0 association must exist and its
-        locked realization must still match the registered observed inventory.
-        Passing an observed_id makes this usable by a parent validating the
-        independently probed *child*, not just its own opening interpreter.
-        """
-        first, second = self.resolve(first), self.resolve(second)
-        observed_id = self.resolve(observed_id)
-        if first == second:
-            return True
-        if observed_id not in {first, second}:
+    def equivalent_executor_identities(self, expected: str | None, actual: str | None) -> bool:
+        """Only the same known, valid observed identity is equal."""
+        if expected is None or actual is None:
             return False
-        portable_id = second if first == observed_id else first
-        observed = self.get(observed_id)["observation"]
-        if observed["kind"] != "observed_unlocked":
+        first, second = self.get(expected), self.get(actual)
+        if first["observation"]["kind"] != "observed_unlocked" or second["observation"]["kind"] != "observed_unlocked":
             return False
-        if portable_id not in self._catalog.portable_realizations_for(observed_id):
+        normalize_observed(first["observation"])
+        normalize_observed(second["observation"])
+        return first["environment_id"] == second["environment_id"]
+
+    def is_current_interpreter(self, environment_id: str | None) -> bool:
+        """Whether a selector is the verified running interpreter."""
+        if environment_id is None:
             return False
-        return self._matches_portable(portable_id, observed)
+        selected = self._select_observed(environment_id)
+        return selected["environment_id"] == self._opening_id
 
-    def equivalent_executor_identities(self, expected: str, actual: str) -> bool:
-        """Check a same-installation observed/portable pair from the R0 registry."""
-        expected, actual = self.resolve(expected), self.resolve(actual)
-        if expected == actual:
-            return True
-        for candidate in (expected, actual):
-            if self.get(candidate)["kind"] == "observed_unlocked":
-                return self.same_verified_realization(
-                    expected, actual, observed_id=candidate,
-                )
-        return False
-
-    def is_current_interpreter(self, environment_id: str) -> bool:
-        """Whether a selector is the verified running interpreter.
-
-        The current portable logical ID and its original observed inventory
-        can both refer to this interpreter, but a different portable ID cannot
-        silently become the current choice. Re-observe before accepting that
-        alias so installed-package drift cannot exploit a historical mapping.
-        """
-        environment_id = self.resolve(environment_id)
-        if environment_id == self._opening_id:
-            return True
-        if (environment_id != self._observed_id
-                or self._opening_id == self._observed_id):
-            return False
-        actual = normalize_environment(observe_environment())
-        if "env_" + fingerprint_observation(actual) != self._observed_id:
-            return False
-        return self.same_verified_realization(
-            environment_id, self._opening_id, observed_id=self._observed_id,
-        )
-
-    def require_local_execution(self, environment_id: str | None = None) -> str:
+    def require_local_execution(
+        self, environment_id: str | None = None, *, require_valid_environment: bool = True,
+    ) -> str | None:
         """Resolve the selector; fail before scientific work when it is not local.
 
         Setting a default or supplying an override never starts another
         interpreter. That execution route is not yet implemented.
         """
-        selected = (
-            self._default_id if environment_id is None
-            else self.get(environment_id)["environment_id"]
-        )
-        if not self.is_current_interpreter(selected):
+        self.refresh_local()
+        selected = self.resolve(environment_id)
+        if selected is not None and not self.is_current_interpreter(selected):
             raise EnvironmentRegistryError(
                 f"Selected environment {selected!r} is registered but is not "
                 "the current Python interpreter. Cross-interpreter execution "
                 "is not yet available; reopen the project under that environment "
                 "or select the current interpreter."
             )
+        self.check_local_validity(require_valid_environment=require_valid_environment)
         return selected
 
-    def resolve(self, environment_id: str | None = None) -> str:
+    def resolve(self, environment_id: str | None = None) -> str | None:
         """Resolve an explicit registered ID or this instance's active default."""
         if environment_id is None:
             return self._default_id
-        return self.get(environment_id)["environment_id"]
+        return self._select_observed(environment_id)["environment_id"]
 
     def bind_interpreter(
         self, environment_id: str, executable: str | Path
@@ -787,7 +861,7 @@ class EnvironmentRegistry:
         Binding is not proof of readiness: each remote execution probes the
         executable's actual observation before any scientific work.
         """
-        environment_id = self.resolve(environment_id)
+        environment_id = self._select_observed(environment_id)["environment_id"]
         path = Path(executable).expanduser().absolute()
         if not path.is_file() or not os.access(path, os.X_OK):
             raise EnvironmentRegistryError(
@@ -797,7 +871,7 @@ class EnvironmentRegistry:
 
     def bound_interpreter(self, environment_id: str) -> Path:
         """Return this session's executable, or reject an unbound/missing one."""
-        environment_id = self.resolve(environment_id)
+        environment_id = self._select_observed(environment_id)["environment_id"]
         path = self._interpreter_bindings.get(environment_id)
         if path is None:
             # A Project records software identities, never machine-local paths.
@@ -805,22 +879,50 @@ class EnvironmentRegistry:
             # *registered observed identity* and fully reverify the installation
             # before installing a new session-only binding. Unmanaged and
             # unverified environments still require an explicit binding.
-            from text_analysis_lab.core.managed_environments import find_cached_interpreter
+            from text_analysis_lab.core.managed_environments import (
+                ManagedEnvironmentError, find_cached_interpreter,
+            )
+            from text_analysis_lab.core.external_environments import find_cached_external_interpreter
+            from text_analysis_lab.core.portable_locks import find_cached_portable_interpreter
 
-            row = self.get(environment_id)
-            if (row["kind"] == "portable_locked"
-                    and row["observation"]["lock"]["kind"] == "uv-project-v1"):
-                from text_analysis_lab.core.portable_locks import find_cached_portable_interpreter
-                path = find_cached_portable_interpreter(self, environment_id)
-            else:
-                path = find_cached_interpreter(environment_id)
-                if path is None:
-                    from text_analysis_lab.core.external_environments import (
-                        find_cached_external_interpreter,
-                    )
-                    path = find_cached_external_interpreter(environment_id)
-            if path is not None:
-                self.bind_interpreter(environment_id, path)
+            # Each finder independently verifies candidates for this exact ID.
+            # A failed cache class is not evidence against another installation.
+            # Do not catch general registry errors (e.g. corrupt selected rows).
+            failures: list[tuple[str, ManagedEnvironmentError]] = []
+            for kind, discover in (
+                ("managed", lambda: find_cached_interpreter(environment_id)),
+                ("external", lambda: find_cached_external_interpreter(environment_id)),
+                ("portable", lambda: find_cached_portable_interpreter(self, environment_id)),
+            ):
+                try:
+                    candidate = discover()
+                    if candidate is None:
+                        continue
+                    if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                        raise ManagedEnvironmentError("Discovered interpreter is missing or not executable.")
+                except ManagedEnvironmentError as exc:
+                    failures.append((kind, exc))
+                    continue
+                self.bind_interpreter(environment_id, candidate)
+                path = candidate
+                break
+            if path is None and failures:
+                details = "; ".join(f"{kind}: {exc}" for kind, exc in failures)
+                # Preserve the original verification cause when only one
+                # cache class failed, as callers could inspect it before
+                # cross-class discovery was introduced.
+                first_error = failures[0][1]
+                cause = (
+                    first_error.__cause__
+                    if len(failures) == 1 and first_error.__cause__ is not None
+                    else first_error
+                )
+                raise ManagedEnvironmentError(
+                    f"Cached interpreters for {environment_id!r} failed re-verification "
+                    f"({details}). No verified installation was found. "
+                    "Inspect the matching caches or explicitly bind a verified interpreter; "
+                    "no installation was changed."
+                ) from cause
         if path is None:
             raise EnvironmentRegistryError(
                 f"Environment {environment_id!r} has no bound Python interpreter. "
@@ -834,85 +936,16 @@ class EnvironmentRegistry:
         return path
 
     def register_portable_specification(self, specification: dict[str, Any]) -> str:
-        """Record a supplied portable lock; do not assert it can run locally."""
-        normalized = normalize_environment(specification)
-        if normalized["kind"] != "portable_locked":
-            raise EnvironmentRegistryError("Expected a portable locked specification.")
-        return self._catalog.register_environment(
-            fingerprint=fingerprint_observation(normalized),
-            schema_version=OBSERVATION_SCHEMA_VERSION,
-            observation_json=_canonical_json(normalized),
+        """Removed: uninstalled recipes are not registry entries."""
+        raise EnvironmentRegistryError(
+            "Cannot register a portable recipe as an environment. Install it explicitly."
         )
 
-    def _matches_portable(self, environment_id: str, observed: dict[str, Any]) -> bool:
-        """Verify an installed, local realization against one declared lock variant.
-
-        Portable spec identity alone does not establish executable compatibility;
-        all observed distribution records (including local wheel/build variants)
-        must match a recorded realization, and TeAL source must be immutable.
-        """
-        spec = self.get(environment_id)["observation"]
-        if (spec["kind"] != "portable_locked"
-                or spec["python"] != observed["python"]
-                or spec["teal"]["version"] != observed["teal"]["version"]):
-            return False
-        source = spec["teal"]["source"]
-        teal_package = next((
-            item for item in observed["distributions"]
-            if item["name"] == "text-analysis-lab"
-        ), None)
-        if teal_package is None:
-            return False
-        if source.get("commit") and teal_package.get("vcs_commit") != source["commit"].lower():
-            return False
-        if source.get("sha256") and teal_package.get("archive_sha256") != source["sha256"].lower():
-            return False
-        if spec["lock"]["kind"] == "uv-project-v1":
-            from text_analysis_lab.core.portable_locks import matches_installed
-            return matches_installed(spec, observed)
-        realizations = spec["lock"]["manifest"].get("realizations")
-        if not isinstance(realizations, list):
-            return False
-        for realization in realizations:
-            if not isinstance(realization, dict) or set(realization) != {"distributions"}:
-                continue
-            try:
-                candidate = _normalize_distribution_records(
-                    realization["distributions"], portable=True,
-                )
-            except EnvironmentRegistryError:
-                continue
-            if candidate == observed["distributions"]:
-                return True
-        return False
-
     def verify_current_portable(self, environment_id: str) -> dict[str, Any]:
-        """Match installed *metadata* to a portable realization and adopt its ID.
-
-        This checks Python, TeAL source metadata and the package inventory only.
-        It does not verify installed wheel bytes against resolver artifact hashes;
-        R2 must provide that stronger verification before claiming exact rebuild.
-        The physical platform is separately observed, not a required lock match.
-        """
-        environment_id = self.resolve(environment_id)
-        observed = normalize_environment(observe_environment())
-        if fingerprint_observation(observed) != self._catalog.get_environment(
-            self._observed_id
-        )["fingerprint"]:
-            raise EnvironmentRegistryError(
-                "Current Python installation changed after Project.open; reopen before verifying."
-            )
-        if not self._matches_portable(environment_id, observed):
-            raise EnvironmentRegistryError(
-                "Installed software does not match any verified portable lock realization."
-            )
-        self._catalog.record_environment_realization(self._observed_id, environment_id)
-        self._opening_id = environment_id
-        self._default_id = environment_id
-        current_platform = getattr(self._catalog, "_execution_platform_id", None)
-        if current_platform is not None:
-            self._catalog.set_execution_context(environment_id, current_platform)
-        return self.get(environment_id)
+        """Removed: no portable recipe can be adopted as an execution identity."""
+        raise EnvironmentRegistryError(
+            "Historical portable recipe is not an observed executor; select the actual installation."
+        )
 
     def _public_row(self, row: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -935,20 +968,14 @@ class EnvironmentRegistry:
             "registered_at": row["registered_at"],
             "observation": observation,
             "kind": observation["kind"],
+            "historical_recipe": observation["kind"] == "portable_locked",
             "verification_level": (
-                "installed_metadata_match"
-                if observation["kind"] == "portable_locked"
-                and row["environment_id"] == self._opening_id
-                else "observed_inventory"
-                if observation["kind"] == "observed_unlocked"
-                and row["environment_id"] == self._observed_id
+                "observed_inventory" if row["environment_id"] == self._opening_id
                 else "not_verified"
             ),
             "readiness": (
-                "current_interpreter"
-                if row["environment_id"] == self._opening_id
-                else "current_observed_interpreter"
-                if row["environment_id"] == self._observed_id
+                "historical_recipe_only" if observation["kind"] == "portable_locked"
+                else "current_interpreter" if row["environment_id"] == self._opening_id
                 else "unverified"
             ),
         }
@@ -975,12 +1002,13 @@ class EnvironmentRegistry:
         return self._public_row(row)
 
     @property
-    def default(self) -> dict[str, Any]:
+    def default(self) -> dict[str, Any] | None:
         """The active default for this Project instance, not a durable setting."""
-        return self.get(self._default_id)
+        return self.get(self._default_id) if self._default_id is not None else None
 
     def set_default(self, environment_id: str) -> dict[str, Any]:
-        """Select any registered historical entry; no execution is implied."""
-        environment = self.get(environment_id)
+        """Select a registered observed inventory; no execution is implied."""
+        environment = self._select_observed(environment_id)
         self._default_id = environment["environment_id"]
+        self._explicit_default = True
         return environment

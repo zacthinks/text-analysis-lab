@@ -51,6 +51,7 @@ def probability_split(
     memo: str | None = None,
     alias: Mapping[str, str] | None = None,
     overwrite: bool = False,
+    require_valid_environment: bool = True,
 ) -> Mapping[str, BaseArtifact]:
     """Draw a fixed-size probability audit sample without replacement.
 
@@ -81,6 +82,7 @@ def probability_split(
         memo=memo,
         alias=alias,
         overwrite=overwrite,
+        require_valid_environment=require_valid_environment,
     )
 
 

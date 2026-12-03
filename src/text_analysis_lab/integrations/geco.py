@@ -30,6 +30,7 @@ from text_analysis_lab.core.errors import (
     OperatorError,
     PipelineError,
 )
+from text_analysis_lab.core.idempotence import prepare_alias_plan, reused_outputs
 from text_analysis_lab.core.lineage import basis_artifact_ids
 from text_analysis_lab.core.types import ArtifactType
 from text_analysis_lab.core.utils import utc_now_iso
@@ -461,6 +462,7 @@ class LinkedGeCoWorkspace:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Freeze a complete multi-code focus task into one binary TeAL artifact.
 
@@ -473,6 +475,13 @@ class LinkedGeCoWorkspace:
             raise GeCoIntegrationError(
                 "export_focus_labels() is available only for a focus-coder workspace."
             )
+        plan = prepare_alias_plan(self._project, (output_label,), alias, overwrite=overwrite)
+        if plan is not None and plan.reuse:
+            return reused_outputs(self._project, plan)[output_label]
+        self._project.environments.refresh_local()
+        self._project.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         code_rows = [dict(row) for row in self._manifest.get("codes", [])]
         if not code_rows:
             raise GeCoIntegrationError("Focus-coder manifest contains no codes.")
@@ -548,6 +557,7 @@ class LinkedGeCoWorkspace:
             memo=provenance,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def resource_diagnostics(self) -> pd.DataFrame:
@@ -613,8 +623,16 @@ class LinkedGeCoWorkspace:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Freeze current atomic human Present/Absent judgments into TeAL."""
+        plan = prepare_alias_plan(self._project, (output_label,), alias, overwrite=overwrite)
+        if plan is not None and plan.reuse:
+            return reused_outputs(self._project, plan)[output_label]
+        self._project.environments.refresh_local()
+        self._project.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         frame = self._coder.export_codes(code)
         if not isinstance(frame, pd.DataFrame):
             frame = pd.DataFrame(frame)
@@ -652,6 +670,7 @@ class LinkedGeCoWorkspace:
             memo=provenance,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def predictors(self) -> list[GeCoPredictorRef]:

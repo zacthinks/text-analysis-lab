@@ -28,6 +28,7 @@ from text_analysis_lab.core.execution_ownership import exclusive_operation_execu
 from text_analysis_lab.core.idempotence import (
     AliasPlan,
     AliasSpec,
+    aliases_present_for_reuse,
     finalize_alias_plan,
     prepare_alias_plan,
     reused_outputs,
@@ -428,11 +429,32 @@ def translate(
     overwrite: bool = False,
     freeze_device: bool = False,
     coordinator_request_id: str | None = None,
+    require_valid_environment: bool = True,
+    _selected_environment_id: str | None = None,
     **params: Any,
 ) -> Mapping[str, BaseArtifact]:
     """Run a new TeAL translation operation and return output artifacts by label."""
+    # A project-bound preparation hook may reconstruct scientific state.
+    # For a strict degenerate session, inspect only the declared output
+    # contract when alias reuse is possible. Never prepare/fit in that case.
+    project.environments.refresh_local()
+    if _selected_environment_id is not None:
+        project.environments.require_local_execution(
+            _selected_environment_id, require_valid_environment=require_valid_environment,
+        )
+    reuse_only = (
+        require_valid_environment is True
+        and project.environments.opening_id is None
+        and not overwrite
+        and aliases_present_for_reuse(project, alias)
+    )
+    if not reuse_only:
+        project.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
     source_bindings = _resolve_sources(project, sources)
-    translator.prepare_for_translation(project=project, sources=source_bindings)
+    if not reuse_only:
+        translator.prepare_for_translation(project=project, sources=source_bindings)
     mode = _select_mode(translator)
     operation_params = translator.validate_operation_params(
         params,
@@ -478,6 +500,9 @@ def translate(
     )
     if alias_plan is not None and alias_plan.reuse:
         return reused_outputs(project, alias_plan)
+    project.environments.check_local_validity(
+        require_valid_environment=require_valid_environment,
+    )
     _warn_batch_size_adjustments(translation_request, input_request)
     route, effective_workers = _select_route(
         translator,
@@ -639,11 +664,21 @@ def _resume_translate_owned(
     # operations with no provenance use the instance's active default for
     # execution selection, without assigning a historical environment ID.
     # Reject unsupported routing before restoring scientific state/checkpoints.
-    recorded = project.catalog.get_operation(operation_id).get("environment_id")
+    project.environments.refresh_local()
+    project.environments.check_local_validity()
+    operation = project.catalog.get_operation(operation_id)
+    recorded = operation.get("environment_id")
+    attempts = project.catalog.list_execution_attempts(operation_id)
+    if any(attempt["environment_id"] is None for attempt in attempts) or (
+        recorded is None and operation.get("platform_id") is not None and not attempts
+    ):
+        raise OperatorError(
+            "Cannot resume a checkpoint with unknown execution environment identity."
+        )
     effective = (
         recorded
         if recorded is not None
-        else project.environments.default["environment_id"]
+        else project.environments.resolve()
     )
     if not project.environments.is_current_interpreter(effective):
         origin = (
@@ -656,6 +691,15 @@ def _resume_translate_owned(
             "not the current Python interpreter. Cross-interpreter resume is "
             "not yet supported; reopen the project under the selected "
             "environment or select the opening interpreter."
+        )
+    if attempts and any(
+        not project.environments.equivalent_executor_identities(
+            attempt["environment_id"], effective,
+        )
+        for attempt in attempts
+    ):
+        raise OperatorError(
+            "Checkpoint execution attempts do not match the verified selected environment."
         )
     metadata = _load_operation_metadata(project, operation_id)
     translator = _load_translator_for_resume(project, operation_id, metadata)

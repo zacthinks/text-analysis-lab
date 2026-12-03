@@ -22,11 +22,14 @@ from typing import Any, Iterator
 
 from text_analysis_lab.core.environments import (
     EnvironmentRegistryError,
+    InvalidEnvironmentError,
     fingerprint_observation,
-    normalize_environment,
+    normalize_observed,
+    register_observed,
 )
 from text_analysis_lab.core.secondary_coordinator import (
     PROTOCOL_VERSION,
+    SecondaryCoordinatorError,
     _pilot_code_digest,
     _run,
 )
@@ -266,14 +269,20 @@ def _interpreter(directory: Path) -> Path:
 def _probe(executable: Path, request: dict[str, Any]) -> dict[str, Any]:
     if not executable.is_file():
         raise ManagedEnvironmentError("Managed interpreter is missing.")
-    exit_code, payload, stderr = _run(executable, "--probe", timeout=120, isolated=True)
+    try:
+        exit_code, payload, stderr = _run(executable, "--probe", timeout=120, isolated=True)
+    except SecondaryCoordinatorError as exc:
+        raise ManagedEnvironmentError("Managed TeAL child probe could not complete.") from exc
     if exit_code or payload is None:
         raise ManagedEnvironmentError(f"Managed TeAL child probe failed: {stderr[-500:]}")
     if payload.get("protocol_version") != PROTOCOL_VERSION:
         raise ManagedEnvironmentError("Managed TeAL has an incompatible R1 protocol.")
     if payload.get("pilot_code_sha256") != _pilot_code_digest():
         raise ManagedEnvironmentError("Managed TeAL source differs from the parent R1 implementation.")
-    observed = normalize_environment(payload["observation"])
+    try:
+        observed = normalize_observed(payload["observation"])
+    except InvalidEnvironmentError as exc:
+        raise ManagedEnvironmentError(f"Cannot verify managed installed inventory: {exc}") from exc
     if observed["kind"] != "observed_unlocked":
         raise ManagedEnvironmentError("Managed TeAL did not report installed software.")
     if payload.get("environment_id") != "env_" + fingerprint_observation(observed):
@@ -457,8 +466,8 @@ def find_cached_interpreter(environment_id: str) -> Path | None:
             marker.get("observed_fingerprint") != environment_id[4:]
         ):
             continue
-        with _request_lock(root / "locks" / (target.name + ".lock")):
-            try:
+        try:
+            with _request_lock(root / "locks" / (target.name + ".lock")):
                 request, _ = _read_cache_manifest(target)
                 if current_commit is None:
                     # The R1 source digest intentionally covers only the pilot.
@@ -469,16 +478,20 @@ def find_cached_interpreter(environment_id: str) -> Path | None:
                     raise ManagedEnvironmentError(
                         "Managed TeAL source commit differs from the current parent."
                     )
-                _verified_cache(target, request, _uv())
-            except (OSError, ValueError, KeyError, ManagedEnvironmentError) as exc:
-                # Another cache may have the same observed identity and still
-                # be valid. Do not let one drifted cache poison the others.
-                failures += 1
-                if first_failure is None:
-                    first_failure = exc
-                continue
-            if first_valid is None:
-                first_valid = _interpreter(target)
+                observed, _ = _verified_cache(target, request, _uv())
+                if fingerprint_observation(observed) != environment_id[4:]:
+                    raise ManagedEnvironmentError("Managed installed inventory differs from selected identity.")
+                executable = _interpreter(target)
+                if not executable.is_file() or not os.access(executable, os.X_OK):
+                    raise ManagedEnvironmentError("Managed interpreter is missing or not executable.")
+                if first_valid is None:
+                    first_valid = executable
+        except (OSError, ValueError, KeyError, ManagedEnvironmentError) as exc:
+            # A separate candidate, even of the same class, may still verify.
+            failures += 1
+            if first_failure is None:
+                first_failure = exc
+            continue
     # Choose the first verified cache by deterministic request-key order.
     if first_valid is not None:
         return first_valid
@@ -601,12 +614,7 @@ def create(
                 raise
         assert verified is not None
         observed, gpu_state = verified
-        fingerprint = fingerprint_observation(observed)
-        environment_id = registry._catalog.register_environment(
-            fingerprint=fingerprint,
-            schema_version=observed["schema_version"],
-            observation_json=json.dumps(observed, sort_keys=True, separators=(",", ":")),
-        )
+        environment_id = register_observed(registry._catalog, observed)
         registry.bind_interpreter(environment_id, _interpreter(target))
         return {
             "environment_id": environment_id,

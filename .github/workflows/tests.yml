@@ -9,6 +9,7 @@ on:
   pull_request:
     branches:
       - main
+      - refactor/environment-manager-v2
       - feature/platforms-and-environments
   workflow_dispatch:
 

@@ -7,6 +7,7 @@ from typing import ClassVar
 import pandas as pd
 import pytest
 
+from text_analysis_lab.core.errors import ArtifactNotFoundError
 from text_analysis_lab.integrations.geco import (
     GeCoIntegrationError,
     GeCoManager,
@@ -122,11 +123,21 @@ class FakeProject:
         self.storage.teal_dir.mkdir(parents=True, exist_ok=True)
         self._artifacts = artifacts
         self.created_frame = None
+        self.catalog = SimpleNamespace(validate_artifact_alias=lambda alias: None)
+        self.environments = SimpleNamespace(
+            resolve=lambda selector: "env_test_local" if selector is None else selector,
+            is_current_interpreter=lambda selected: selected == "env_test_local",
+            refresh_local=lambda: None,
+            check_local_validity=lambda **kwargs: None,
+        )
 
     def get_artifact(self, ref):
         if isinstance(ref, FakeArtifact):
             return ref
-        return self._artifacts[str(ref)]
+        try:
+            return self._artifacts[str(ref)]
+        except KeyError:
+            raise ArtifactNotFoundError(str(ref)) from None
 
     def from_keyed_frame(self, documents, frame, **kwargs):
         self.created_frame = frame.copy()
