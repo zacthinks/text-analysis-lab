@@ -497,9 +497,18 @@ def test_secondary_probe_evidence_and_code_compatibility(two_interpreters):
         with pytest.raises(EnvironmentRegistryError, match="claimed"):
             _check_probe(project, b, changed)
         incompatible = copy.deepcopy(payload)
-        incompatible["pilot_code_sha256"] = "0" * 64
+        incompatible["pilot_code_sha256"] = "not-a-digest"
         with pytest.raises(SecondaryCoordinatorError, match="implementation/source"):
             _check_probe(project, b, incompatible)
+        # Different implementation bytes are compatible only when the actual
+        # selected inventory and versioned execution contract still agree.
+        different_source = copy.deepcopy(payload)
+        different_source["pilot_code_sha256"] = "a" * 64
+        _check_probe(project, b, different_source)
+        incompatible_contract = copy.deepcopy(payload)
+        incompatible_contract["execution_contract"]["checkpoint"] += 1
+        with pytest.raises(SecondaryCoordinatorError, match="capability/persistence"):
+            _check_probe(project, b, incompatible_contract)
         assert project.catalog.operation_for_coordinator_request("missing") is None
 
 
