@@ -76,6 +76,7 @@ class GeCoFrozenGeometry(BaseTranslator):
     def __init__(
         self, export: Any = None, *, text_field: str = "text",
         workspace_name: str, project_id: str,
+        external_columns: Sequence[str] | None = None,
         _state: Mapping[str, Any] | None = None,
         operator_id: str | None = None,
     ) -> None:
@@ -94,8 +95,12 @@ class GeCoFrozenGeometry(BaseTranslator):
         kind = descriptor["kind"]
         if kind == "count":
             columns = [str(v) for v in export.state["vectorizer"].get_feature_names_out()]
+        elif kind == "external" and external_columns is not None:
+            columns = list(external_columns)
         else:
             columns = [f"feature_{i}" for i in range(descriptor["feature_width"])]
+        if len(columns) != descriptor["feature_width"] or len(set(columns)) != len(columns):
+            raise OperatorError("Frozen geometry feature labels do not match its retained width.")
         self._state = json.loads(json.dumps({
             "descriptor": descriptor, "text_field": text_field,
             "workspace_name": workspace_name, "project_id": project_id,
@@ -126,7 +131,11 @@ class GeCoFrozenGeometry(BaseTranslator):
             if device not in (None, "cpu"):
                 raise OperatorError("This GeCo geometry replay supports CPU only.")
             return "cpu"
-        return super().resolve_execution_device(device or "cpu") or "cpu"
+        if self._frozen_device_lock is None and device in (None, "cpu"):
+            return "cpu"
+        return super().resolve_execution_device(device if device is not None else (
+            None if self._frozen_device_lock else "cpu"
+        )) or "cpu"
 
     def execution_capabilities(self, *, project=None) -> ExecutionCapabilities:
         if self._external:
@@ -154,7 +163,7 @@ class GeCoFrozenGeometry(BaseTranslator):
             end = project.get_artifact(ref["artifact_id"])
             if start.artifact_type.value != "table" or end.artifact_type.value != (
                 "sparse_matrix" if descriptor["matrix_sparse"] else "dense_matrix"
-            ) or len(end.get_data_columns()) != descriptor["feature_width"]:
+            ) or list(end.get_data_columns()) != self._state["columns"]:
                 raise OperatorError("External geometry artifact kind or width no longer matches.")
             pipeline = project.pipeline(start=start, end=end, allow_looser_lineage=True)
             caps = pipeline.execution_capabilities(project=project)
@@ -184,9 +193,7 @@ class GeCoFrozenGeometry(BaseTranslator):
     def validate_operation_params(self, params, *, sources, mode):
         if set(params) - {"device"} or mode != "translate":
             raise OperatorError("GeCo geometry accepts only an execution device in translate mode.")
-        if "device" in params:
-            return {"device": self.resolve_execution_device(params["device"])}
-        return {}
+        return {"device": self.resolve_execution_device(params.get("device"))}
 
     def input_request(self, *, sources, mode, request):
         if mode != "translate":
@@ -275,7 +282,7 @@ class GeCoFrozenGeometry(BaseTranslator):
         if manifest != {"geometry_file": _ASSET}:
             raise OperatorError("Missing frozen GeCo geometry asset.")
         export = joblib.load(assets_dir / _ASSET)
-        if _descriptor(export) != self._state["descriptor"]:
+        if json.loads(json.dumps(_descriptor(export))) != self._state["descriptor"]:
             raise OperatorError("Frozen GeCo geometry asset contradicts its descriptor.")
         self._export = export
 
@@ -286,7 +293,7 @@ class GeCoFrozenGeometry(BaseTranslator):
         intermediate_dir.mkdir(parents=True, exist_ok=True)
         state = {
             "config": self.to_json_state(), "assets": self.save_assets(intermediate_dir),
-            "input_label": self._input_label,
+            "input_label": self._input_label, "device_lock": self._frozen_device_lock,
         }
         (intermediate_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
@@ -297,4 +304,5 @@ class GeCoFrozenGeometry(BaseTranslator):
         obj.operator_id = operator_id
         obj.load_assets(intermediate_dir, state["assets"])
         obj._input_label = state["input_label"]
+        obj._frozen_device_lock = state.get("device_lock")
         return obj
