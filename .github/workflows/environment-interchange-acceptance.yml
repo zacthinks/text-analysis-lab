@@ -1,0 +1,24 @@
+name: Environment interchange acceptance
+
+on:
+  push:
+    branches:
+      - refactor/env-v2-interchange
+  workflow_dispatch:
+
+jobs:
+  interchange:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      TEAL_REAL_MANAGED_ACCEPTANCE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+      - run: uv python install 3.11
+      - run: uv sync --python 3.11 --no-default-groups
+      - run: uv run --no-default-groups --with pytest pytest --acceptance -q -rs tests/test_environment_interchange.py tests/test_environment_names_and_external_files.py
