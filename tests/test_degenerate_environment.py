@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 
+import pandas as pd
 import pytest
 
 from text_analysis_lab import Pipeline, Project
@@ -153,6 +154,21 @@ def test_degenerate_operations_separate_permissions_and_nullable_provenance(tmp_
         _assert_unknown(project, sample)
         with pytest.raises(InvalidEnvironmentError):
             project.translate(FeatureMatrix(), output)
+        matrix = project.translate(
+            FeatureMatrix(data_columns=False, metadata_columns=["text_words"]),
+            output, require_valid_environment=False,
+        )["output"]
+        _assert_unknown(project, matrix)
+        for artifact in project.split(
+            source, proportions=(0.5, 0.5), random_state=1,
+            require_valid_environment=False,
+        ).values():
+            _assert_unknown(project, artifact)
+        keyed = project.from_keyed_frame(
+            source, pd.DataFrame({"row_id": [0, 1], "score": [0.1, 0.2]}),
+            data_fields="score", require_valid_environment=False,
+        )
+        _assert_unknown(project, keyed)
         assert project.environments.list() == []
     with Project.open(path, require_valid_environment=False) as reopened:
         assert reopened.environments.list() == []
@@ -198,3 +214,51 @@ def test_unknown_checkpoint_identity_never_authorizes_recovery(tmp_path, install
         assert project.execution_attempts(operation["operation_id"])
         with pytest.raises(OperatorError, match="unknown execution environment"):
             project.resume_operation(operation["operation_id"], require_valid_environment=False)
+
+
+def test_every_structural_entrypoint_rejects_before_writes(tmp_path, installed):
+    path = tmp_path / "all-entrypoints"
+    with Project.create(path, "entrypoints") as project:
+        csv = _csv(tmp_path)
+        source = project.read_csv(csv, text_fields="text", metadata_fields=None)
+        (installed / "tornado-6.6.1.dist-info").mkdir()
+        frame = pd.DataFrame({"row_id": [0, 1], "score": [0.1, 0.2]})
+        requests = [
+            lambda: project.read_csv(csv, text_fields="text", metadata_fields=None),
+            lambda: project.read_csv_folder(tmp_path, text_fields="text", metadata_fields=None),
+            lambda: project.read_excel(csv, text_fields="text", metadata_fields=None),
+            lambda: project.read_excel_folder(tmp_path, text_fields="text", metadata_fields=None),
+            lambda: project.read_jsonl(csv, text_fields="text", metadata_fields=None),
+            lambda: project.read_parquet(csv, text_fields="text", metadata_fields=None),
+            lambda: project.folder_inventory(tmp_path),
+            lambda: project.subset(source, lambda rows: [True] * len(rows)),
+            lambda: project.feature_subset(source, lambda rows: [True] * len(rows)),
+            lambda: project.set_primary_keys(source, levels={}, leaf_key="row_id"),
+            lambda: project.collapse_runs(source, by="row_id"),
+            lambda: project.select_keys(source, [0]),
+            lambda: project.sample(source, n=1),
+            lambda: project.restrict(source, to=source),
+            lambda: project.aggregate(source, to_key="row_id"),
+            lambda: project.split(source),
+            lambda: project.probability_sample(source, n=1),
+            lambda: project.probability_split(source, n=1),
+            lambda: project.register_external(frame, primary_key="row_id", data_fields="score"),
+            lambda: project.from_keyed_frame(source, frame, data_fields="score"),
+            lambda: project.attach_metadata(source, frame, metadata_fields="score"),
+            lambda: project.binary_code(
+                source, text_source=source, text_field="text", instructions="Code text",
+            ),
+            lambda: project.merge([source]),
+            lambda: project.join(source),
+        ]
+        baseline = project.storage.manifest_path.read_bytes()
+        operations = project.list_operations()
+        operators = project.list_operators()
+        artifacts = project.list_artifacts()
+        for request in requests:
+            with pytest.raises(InvalidEnvironmentError):
+                request()
+            assert project.storage.manifest_path.read_bytes() == baseline
+            assert project.list_operations() == operations
+            assert project.list_operators() == operators
+            assert project.list_artifacts() == artifacts
