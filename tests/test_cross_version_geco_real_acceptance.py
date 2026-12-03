@@ -274,3 +274,86 @@ def test_historical_linked_handle_does_not_migrate_in_parent(historical, monkeyp
         assert server.wait(timeout=10)
         linked.close()
     assert _geco_schema(root) == 21
+
+
+def test_historical_managed_request_reuses_original_cache(historical, monkeypatch):
+    root, cache, old, marker = historical
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(cache))
+    before = marker.read_bytes()
+    with Project.open(root) as project:
+        reused = project.environments.create(teal=OLD_TEAL, teal_extras=["geco"], gpu=False)
+        assert reused["reused"]
+        assert reused["environment_id"] == old["id"]
+        assert reused["teal_version"] == "0.13.0"
+    assert marker.read_bytes() == before
+
+
+def test_historical_geco_from_degenerate_parent(historical, tmp_path, monkeypatch):
+    root, cache, old, marker = historical
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(cache))
+    parent_only = tmp_path / "parent-only"
+    parent_only.mkdir()
+    (parent_only / "broken-parent-1.0.dist-info").mkdir()
+    monkeypatch.syspath_prepend(str(parent_only))
+    with Project.open(root, require_valid_environment=False) as project:
+        assert project.environments.opening_id is None
+        assert project.environments.default is None
+        before = {row["environment_id"] for row in project.environments.list()}
+        server = project.geco.launch("coding", environment=old["id"], device="cpu", warmup=False)
+        try:
+            assert not server.closed and server.execution_device == "cpu"
+        finally:
+            server.close()
+        assert server.wait(timeout=10)
+        assert project.environments.opening_id is None
+        assert {row["environment_id"] for row in project.environments.list()} == before
+
+
+def test_historical_child_portable_adoption_is_rejected_before_execution(historical, tmp_path, monkeypatch):
+    from text_analysis_lab.translators import TextLength
+
+    root, cache, old, marker = historical
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(cache))
+    copy = tmp_path / "portable-history"
+    shutil.copytree(root, copy)
+    script = """
+import hashlib
+import sys
+from text_analysis_lab import Project
+from text_analysis_lab.core.environments import (
+    _canonical_json, _normalize_portable_manifest, observe_environment,
+    normalize_environment,
+)
+with Project.open(sys.argv[1]) as project:
+    observed = normalize_environment(observe_environment())
+    assert project.environments.opening_id == sys.argv[2]
+    teal = next(row for row in observed["distributions"] if row["name"] == "text-analysis-lab")
+    manifest = _normalize_portable_manifest({"realizations": [{"distributions": observed["distributions"]}]})
+    spec = {
+        "schema_version": 2, "kind": "portable_locked", "python": observed["python"],
+        "teal": {"version": teal["version"], "source": {"vcs": "git", "commit": teal["vcs_commit"]}},
+        "extras": [], "lock": {"kind": "uv", "manifest": manifest,
+        "sha256": hashlib.sha256(_canonical_json(manifest).encode("utf-8")).hexdigest()},
+    }
+    portable = project.environments.register_portable_specification(spec)
+    project.environments.verify_current_portable(portable)
+    assert project.environments.opening_id == portable
+with Project.open(sys.argv[1]) as reopened:
+    assert reopened.environments.opening_id == portable
+print(portable)
+"""
+    portable = _run([old["child"], "-I", "-c", script, str(copy), old["id"]]).strip().splitlines()[-1]
+    with Project.open(copy) as project:
+        assert portable in project.catalog.portable_realizations_for(old["id"])
+        tables = ("operations", "operation_execution_attempts", "environment_realizations",
+                  "project_environments", "environment_names")
+        def snapshot():
+            return {name: [tuple(row) for row in project.catalog.con.execute(f"SELECT * FROM {name}")]
+                    for name in tables}
+        before = snapshot()
+        with pytest.raises(Exception, match="portable identity"):
+            project.geco.launch("coding", environment=old["id"], device="cpu", warmup=False)
+        with pytest.raises(Exception, match="portable identity"):
+            project.translate(TextLength({"text": "words"}), old["source"], environment=old["id"])
+        assert snapshot() == before
+        assert _geco_schema(copy) == 21
