@@ -899,13 +899,20 @@ class LinkedGeCoWorkspace:
         if "text_field" not in self._manifest:
             raise GeCoIntegrationError("Linked GeCo workspace has no declared text field.")
         exported = method(name)
-        translator = GeCoFrozenGeometry(
-            exported, text_field=self._manifest["text_field"],
-            workspace_name=self.name, project_id=self._project.project_id,
-        )
+        external_columns = None
         if exported.kind == "external":
             if self._provider is None:
                 raise GeCoIntegrationError("External geometry requires its original TeAL provider.")
+            ref = exported.external_ref
+            if not isinstance(ref, Mapping) or not isinstance(ref.get("artifact_id"), str):
+                raise GeCoIntegrationError("External geometry lacks a supported TeAL artifact reference.")
+            external_columns = self._project.get_artifact(ref["artifact_id"]).get_data_columns()
+        translator = GeCoFrozenGeometry(
+            exported, text_field=self._manifest["text_field"],
+            workspace_name=self.name, project_id=self._project.project_id,
+            external_columns=external_columns,
+        )
+        if exported.kind == "external":
             translator.prepare_for_translation(project=self._project, sources={})
         return translator
 
