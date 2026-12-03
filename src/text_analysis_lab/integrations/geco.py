@@ -1163,7 +1163,15 @@ class GeCoManager:
         geometry_name: str | None = None,
         overwrite: bool = False,
     ) -> LinkedGeCoWorkspace:
-        """Create a fixed-universe GeCo workspace linked to TeAL numerical artifacts."""
+        """Create or reuse a compatible fixed-universe linked GeCo workspace.
+
+        For example, repeat ``project.geco.create("aera_abstracts",
+        documents=cleaned, text_field="text",
+        metadata_fields=["record_type", "session_type"])`` to resume exploration.
+        Explicit resources must already match on reuse; omitted resources do not
+        constrain subsequent exploratory additions. Use overwrite=True only to
+        intentionally replace the existing workspace.
+        """
         workspace_name = _validate_workspace_name(name)
         text_field = _validate_field_name(text_field, kind="text_field")
         display_field = _validate_field_name(
@@ -1220,6 +1228,29 @@ class GeCoManager:
                 raise GeCoIntegrationError(f"Duplicate projection name {view_name!r}.")
             projection_artifacts[view_name] = self._validate_numerical_resource(
                 ref, documents_artifact, purpose=f"projection {view_name!r}"
+            )
+
+        manifest_path = self._manifest_path(workspace_name)
+        workspace_path = self._workspace_path(workspace_name)
+        if not overwrite and (
+            manifest_path.exists() or manifest_path.is_symlink()
+            or workspace_path.exists() or workspace_path.is_symlink()
+        ):
+            return self._reuse_exploratory_workspace(
+                workspace_name,
+                expected={
+                    "documents_artifact_id": documents_artifact.artifact_id,
+                    "text_artifact_id": text_artifact.artifact_id,
+                    "display_text_artifact_id": display_artifact.artifact_id,
+                    "text_field": text_field,
+                    "display_text_field": display_field,
+                    "metadata_fields": list(metadata),
+                },
+                geometry=geometry_artifact,
+                geometry_name=external_geometry_name,
+                text=text_artifact,
+                projections=projection_artifacts,
+                topic_models=topic_models,
             )
 
         document_frame = self._source_document_frame(
@@ -1382,6 +1413,123 @@ class GeCoManager:
             if workspace_path.exists():
                 shutil.rmtree(workspace_path, ignore_errors=True)
             raise
+
+    def _reuse_exploratory_workspace(
+        self,
+        name: str,
+        *,
+        expected: Mapping[str, Any],
+        geometry: BaseArtifact | None,
+        geometry_name: str | None,
+        text: BaseArtifact,
+        projections: Mapping[str, BaseArtifact],
+        topic_models: Mapping[str, Mapping[str, Any]] | None,
+    ) -> LinkedGeCoWorkspace:
+        """Check persisted associations without registering or fitting resources."""
+        def conflict(field: str) -> GeCoIntegrationError:
+            return GeCoIntegrationError(
+                f"Linked GeCo workspace {name!r} already exists with incompatible "
+                f"{field}. Use project.geco.open(name), choose another name, "
+                "or explicitly create(..., overwrite=True) to replace it."
+            )
+
+        manifest_path = self._manifest_path(name)
+        workspace_path = self._workspace_path(name)
+        try:
+            if (
+                not manifest_path.is_file()
+                or not workspace_path.is_dir()
+                or not (workspace_path / "project.sqlite3").is_file()
+            ):
+                raise GeCoIntegrationError("Missing manifest, workspace or GeCo database.")
+            manifest = self._read_manifest(name)
+            if self._workspace_path_from_manifest(manifest) != workspace_path.resolve():
+                raise GeCoIntegrationError("Manifest workspace path does not match its name.")
+        except Exception as exc:
+            raise GeCoIntegrationError(
+                f"Linked GeCo workspace {name!r} has incomplete or invalid persisted "
+                "state. Inspect the manifest and workspace before attempting recovery."
+            ) from exc
+
+        if manifest.get("mode", "explore") != "explore":
+            raise conflict("mode")
+        for field, value in expected.items():
+            if manifest.get(field) != value:
+                raise conflict(field)
+
+        try:
+            handle = self.open(name)
+        except Exception as exc:
+            raise GeCoIntegrationError(
+                f"Could not reopen linked GeCo workspace {name!r}; inspect its "
+                "persisted state before attempting recovery."
+            ) from exc
+
+        if geometry is not None:
+            matches = [
+                row for row in handle.coder.geometries(public_only=False)
+                if row.get("name") == geometry_name
+                and row.get("external_ref") == _external_ref(geometry, text=text)
+                and row.get("supports_query")
+                and row.get("supports_text_transform")
+                and row.get("public")
+            ]
+            if len(matches) != 1:
+                raise conflict(f"geometry {geometry_name!r}")
+            geometry_id = matches[0]["geometry_id"]
+            views = handle.coder.views(geometry_id) if projections else ()
+            for view_name, artifact in projections.items():
+                if not any(
+                    row.get("name") == view_name
+                    and row.get("external_ref") == _external_ref(artifact)
+                    for row in views
+                ):
+                    raise conflict(f"projection {view_name!r}")
+
+        if topic_models:
+            records = handle.coder.topic_models()
+            for raw_name, specification in topic_models.items():
+                topic_name = _validate_resource_name(raw_name, kind="topic model")
+                if (
+                    not isinstance(specification, Mapping)
+                    or set(specification) - {
+                        "membership", "dominant", "description", "topic_labels"
+                    }
+                    or not {"membership", "dominant"}.issubset(specification)
+                ):
+                    raise conflict(f"topic model {topic_name!r} settings")
+                labels = specification.get("topic_labels")
+                if labels is not None and (
+                    not isinstance(labels, Mapping)
+                    or any(
+                        not isinstance(key, str) or not key.strip()
+                        or not isinstance(value, str) or not value.strip()
+                        for key, value in labels.items()
+                    )
+                ):
+                    raise conflict(f"topic model {topic_name!r} labels")
+                requested = {
+                    "membership_artifact_id": self.project.get_artifact(
+                        specification["membership"]
+                    ).artifact_id,
+                    "dominant_artifact_id": self.project.get_artifact(
+                        specification["dominant"]
+                    ).artifact_id,
+                    "description_artifact_id": (
+                        self.project.get_artifact(specification["description"]).artifact_id
+                        if specification.get("description") is not None else None
+                    ),
+                    "topic_labels": {
+                        key: value.strip() for key, value in (labels or {}).items()
+                    },
+                }
+                if not any(
+                    row.get("name") == topic_name
+                    and all(row.get(key) == value for key, value in requested.items())
+                    for row in records
+                ):
+                    raise conflict(f"topic model {topic_name!r}")
+        return handle
 
     def create_focus(
         self,
