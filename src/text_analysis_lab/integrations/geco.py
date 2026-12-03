@@ -685,17 +685,50 @@ class LinkedGeCoWorkspace:
 
     def export_predictor(
         self,
-        ref: GeCoPredictorRef,
+        ref: GeCoPredictorRef | str,
         *,
+        kind: str | None = None,
         allow_stale: bool = False,
     ) -> GeCoPredictor:
         """Freeze one retained GeCo predictor as a serializable TeAL translator.
 
-        Export never retrains. A current GeCo predictor export is preferred. Older
-        classifier-only GeCo builds are supported as a one-member compatibility
-        path until they implement the neutral frozen-predictor export contract.
+        Pass a unique active predictor name or a reference from predictors().
+        Use kind="classifier" or kind="committee" to restrict name lookup.
+        A supplied reference must still identify the same active predictor.
+        Export never retrains. Older classifier-only GeCo builds retain their
+        one-member compatibility path.
         """
-        resolved = _require_predictor_ref(ref)
+        if kind is not None and kind not in ("classifier", "committee"):
+            raise GeCoIntegrationError("Predictor kind must be 'classifier' or 'committee'.")
+        if isinstance(ref, str):
+            matches = [
+                candidate
+                for candidate in self.predictors()
+                if candidate.name == ref
+                and candidate.kind in ("classifier", "committee")
+                and (kind is None or candidate.kind == kind)
+            ]
+            if len(matches) != 1:
+                qualifier = "" if kind is None else f" of kind {kind!r}"
+                raise GeCoIntegrationError(
+                    f"Expected exactly one active GeCo predictor named {ref!r}"
+                    f"{qualifier}; found {len(matches)}. "
+                    "Inspect linked.predictors() and specify a kind or an exact reference."
+                )
+            resolved = matches[0]
+        elif isinstance(ref, GeCoPredictorRef):
+            resolved = ref
+            if kind is not None and kind != resolved.kind:
+                raise GeCoIntegrationError(
+                    f"Requested kind {kind!r} does not match the reference kind "
+                    f"{resolved.kind!r}."
+                )
+        else:
+            raise TypeError("Expected a predictor name or a GeCoPredictorRef.")
+        if resolved.kind not in ("classifier", "committee"):
+            raise GeCoIntegrationError(
+                f"Unsupported GeCo predictor kind {resolved.kind!r} for export."
+            )
         method = getattr(self._coder, "export_predictor", None)
         if callable(method):
             # Current GeCo requires the exact native predictor reference returned by
@@ -750,14 +783,21 @@ class LinkedGeCoWorkspace:
             raise GeCoIntegrationError(
                 "Installed GeCo does not expose the legacy classifier export contract."
             )
+        specs = [dict(row) for row in classifier_specs()]
         rows = [
-            dict(row)
-            for row in classifier_specs()
+            row for row in specs
             if int(row.get("classifier_spec_id", -1)) == int(ref.id)
         ]
-        if len(rows) != 1:
+        named = [row for row in specs if row.get("name") == ref.name]
+        if (
+            len(rows) != 1
+            or len(named) != 1
+            or rows[0] is not named[0]
+            or int(rows[0]["code_id"]) != ref.code_id
+        ):
             raise GeCoIntegrationError(
-                f"Could not resolve GeCo classifier id {ref.id!r} for export."
+                "The selected legacy GeCo classifier reference is no longer uniquely "
+                "current. Refresh linked.predictors() and resolve any duplicate names."
             )
         spec = rows[0]
         status = _legacy_classifier_status(self._coder, spec)
@@ -1989,15 +2029,6 @@ def _normalize_predictor_ref(record: Any) -> GeCoPredictorRef:
         code_id=(None if code_id is None else int(code_id)),
         name=name.strip(),
     )
-
-
-def _require_predictor_ref(ref: GeCoPredictorRef) -> GeCoPredictorRef:
-    if not isinstance(ref, GeCoPredictorRef):
-        raise TypeError(
-            "linked.export_predictor(...) requires a GeCoPredictorRef returned by "
-            "linked.predictors(); bare predictor names are intentionally not accepted."
-        )
-    return ref
 
 
 def _resolve_native_predictor_ref(coder: Any, ref: GeCoPredictorRef) -> Any:
