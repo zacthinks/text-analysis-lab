@@ -104,7 +104,7 @@ with Project.create(root, "historical") as p:
         server.close()
     assert server.wait(timeout=10)
     print(json.dumps({"id": child_id, "child": str(child),
-                      "geometry": int(geometry["geometry_id"])}))
+                      "geometry": int(geometry["geometry_id"]), "source": docs.artifact_id}))
 """
     result = json.loads(_run([str(python), "-I", "-c", script, str(project_path)],
                              env=env).strip().splitlines()[-1])
@@ -225,3 +225,48 @@ def test_old_child_rejects_actually_migrated_workspace(historical, tmp_path, mon
     assert _geco_schema(copy) == 22
     assert _geco_schema(root) == 21
     assert marker.read_bytes() == before
+
+
+def test_historical_child_executes_fresh_textlength_with_actual_provenance(historical, monkeypatch):
+    from text_analysis_lab.translators import TextLength
+
+    root, cache, old, marker = historical
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(cache))
+    before = marker.read_bytes()
+    with Project.open(root) as project:
+        source = project.get_artifact(old["source"])
+        parent_id = project.environments.opening_id
+        assert parent_id != old["id"]
+        result = project.translate(
+            TextLength(text_field="text"), source, environment=old["id"],
+            alias="historical_child_length",
+        )["output"]
+        operation = project.catalog.get_operation(result.descriptor["operation_id"])
+        assert operation["environment_id"] == old["id"]
+        attempts = project.catalog.list_execution_attempts(operation["operation_id"])
+        assert attempts[-1]["environment_id"] == old["id"]
+        assert attempts[-1]["outcome"] == "complete"
+        assert attempts[-1]["platform_id"] == operation["platform_id"]
+        assert operation["coordinator_request_id"] == attempts[-1]["coordinator_request_id"]
+        reused = project.translate(
+            TextLength(text_field="text"), source, environment=old["id"],
+            alias="historical_child_length",
+        )["output"]
+        assert reused.artifact_id == result.artifact_id
+    assert marker.read_bytes() == before
+
+
+def test_historical_linked_handle_does_not_migrate_in_parent(historical, monkeypatch):
+    root, cache, old, marker = historical
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(cache))
+    with Project.open(root) as project:
+        linked = project.geco.open("coding", defer_native=True)
+        server = linked.launch(environment=old["id"], device="cpu", warmup=False)
+        try:
+            assert server.port > 0 and not server.closed
+            assert _geco_schema(root) == 21
+        finally:
+            server.close()
+        assert server.wait(timeout=10)
+        linked.close()
+    assert _geco_schema(root) == 21
