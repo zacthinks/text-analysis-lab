@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -103,11 +104,21 @@ def test_multiple_real_metadata_failures_and_no_credential_disclosure(installed)
     (missing / "METADATA").write_text(
         "Metadata-Version: 2.1\nVersion: 1.0\n", encoding="utf-8",
     )
+    missing_version = installed / "bad-version-1.0.dist-info"
+    missing_version.mkdir()
+    (missing_version / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: bad-version\n", encoding="utf-8",
+    )
+    unreadable = installed / "bad-unreadable-1.0.dist-info"
+    unreadable.mkdir()
+    (unreadable / "METADATA").mkdir()
     with pytest.raises(InvalidEnvironmentError) as caught:
         env.observe_environment()
     message = str(caught.value)
     assert "bad-origin-1.0.dist-info" in message
     assert "bad-name-1.0.dist-info" in message
+    assert "bad-version-1.0.dist-info" in message
+    assert "bad-unreadable-1.0.dist-info" in message
     assert "secret" not in message
     assert str(installed) not in message
 
@@ -262,3 +273,63 @@ def test_every_structural_entrypoint_rejects_before_writes(tmp_path, installed):
             assert project.list_operations() == operations
             assert project.list_operators() == operators
             assert project.list_artifacts() == artifacts
+
+
+def test_linked_geco_label_exports_respect_independent_permission(tmp_path, installed):
+    from text_analysis_lab.integrations.geco import LinkedGeCoWorkspace
+
+    with Project.create(tmp_path / "geco", "geco", require_valid_environment=False) as project:
+        assert project.environments.opening_id is not None
+        source = project.read_csv(_csv(tmp_path), text_fields="text", metadata_fields=None)
+        coder = SimpleNamespace(
+            export_codes=lambda code: pd.DataFrame({"row_id": [0, 1], "label": [1, 0]}),
+        )
+        manager = SimpleNamespace(project=project)
+        workspace = LinkedGeCoWorkspace(
+            manager,
+            {"name": "audit", "documents_artifact_id": source.artifact_id,
+             "mode": "focus_coder", "codes": [{"name": "quality", "code_id": 1}]},
+            coder, None,
+        )
+        (installed / "tornado-6.6.1.dist-info").mkdir()
+        before = project.list_operations()
+        with pytest.raises(InvalidEnvironmentError):
+            workspace.export_codes(1)
+        with pytest.raises(InvalidEnvironmentError):
+            workspace.export_focus_labels()
+        assert project.list_operations() == before
+
+        labels = workspace.export_codes(
+            1, alias="labels", require_valid_environment=False,
+        )
+        _assert_unknown(project, labels)
+        focus = workspace.export_focus_labels(
+            alias="focus", require_valid_environment=False,
+        )
+        _assert_unknown(project, focus)
+        assert workspace.export_codes(1, alias="labels").artifact_id == labels.artifact_id
+        assert workspace.export_focus_labels(alias="focus").artifact_id == focus.artifact_id
+
+
+def test_explicit_selected_local_drift_never_falls_back_to_unknown(tmp_path, installed, monkeypatch):
+    from text_analysis_lab.core import project as project_module
+    from text_analysis_lab.core.environments import EnvironmentRegistryError
+
+    with Project.create(tmp_path / "drift", "drift") as project:
+        source = project.read_csv(_csv(tmp_path), text_fields="text", metadata_fields=None)
+        selected = project.environments.opening_id
+        original = project_module._translate
+
+        def change_installation(*args, **kwargs):
+            (installed / "tornado-6.6.1.dist-info").mkdir()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(project_module, "_translate", change_installation)
+        before = project.list_operations()
+        with pytest.raises(EnvironmentRegistryError, match="Selected environment"):
+            project.translate(
+                TextLength({"text": "words"}), source,
+                environment=selected, require_valid_environment=False,
+            )
+        assert project.list_operations() == before
+        assert project.environments.opening_id is None
