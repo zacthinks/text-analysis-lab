@@ -70,6 +70,8 @@ result = project.translate(
 )["output"]
 ~~~
 
+The selected child need not have the parent's TeAL version or source commit. TeAL checks its actual registered inventory, the supported operation protocol and persistence contract. Historical TeAL 0.13/0.14 children have a narrowly supported compatibility path for built-in TextLength; recovery requires a checkpoint with known matching observed-executor provenance and compatible durable state. A historical child that could adopt a portable recipe identity is refused before execution. Other unsupported contracts fail explicitly rather than falling back to the parent.
+
 The original environment/platform references on a persisted operation remain its historical provenance. `project.execution_attempts(operation_id)` records additional attempts. Device/backend constraints saved in frozen operators remain authoritative; a change in platform observation alone does not automatically prohibit CPU-compatible resume, but software metadata matching alone cannot guarantee native checkpoint portability.
 
 ### Explicit uv-managed environments
@@ -82,7 +84,7 @@ created = project.environments.create(teal_extras=["parallel"], gpu="auto")
 project.environments.set_default(created["environment_id"])
 ~~~
 
-These managed installations are recorded as actual observed inventories, independently of how they were provisioned. For Torch-related extras, `gpu="auto"` prefers usable verified GPU execution but permits CPU fallback; `gpu=True` requires a working accelerator, while `gpu=False` chooses the supported CPU setup. No OS drivers, CUDA Toolkit, or scientific model weights are silently installed. The parent interpreter is not modified.
+These managed installations are recorded as actual observed inventories, independently of how they were provisioned. For Torch-related extras, `gpu="auto"` prefers usable verified GPU execution but permits CPU fallback; `gpu=True` requires a working accelerator, while `gpu=False` chooses the supported CPU setup. No OS drivers, CUDA Toolkit, or scientific model weights are silently installed. The parent interpreter is not modified. An explicit full Git commit via `teal=` selects that immutable source; cache rediscovery validates the installation against its original recorded request and fingerprint, not the current parent source. For a different commit the installed version and extras are verified against the selected source.
 
 ### Portable resolved specifications
 
@@ -94,7 +96,7 @@ resolved = project.environments.create_specification(
 )
 project.environments.export_specification(resolved, "software-lock.json")
 
-# In a recipient Project with compatible immutable TeAL source:
+# In a recipient Project:
 recipe = recipient.environments.import_specification("software-lock.json")
 installation = recipient.environments.create_from_specification(recipe)
 recipient.environments.set_default(installation["environment_id"])
@@ -122,7 +124,7 @@ focus_server = project.geco.launch_focus(
 focus_server.close()
 ~~~
 
-When `environment` is omitted, the Project instance's current default is used. Child startup probes installed TeAL and GeCo compatibility and actual HTTP readiness; unbound interpreters, missing packages, strict unsupported devices and occupied explicit ports fail with diagnostics rather than silently falling back to the parent. Different launched servers are independently closeable. R3 does not install dependencies or certify real CUDA/MPS hardware.
+When `environment` is omitted, the Project instance's current default is used. A child may use a different compatible TeAL or GeCo version. The launch verifies the selected child's supported protocol and actual linked workspace and database schemas before it opens the workspace. A child launch does not migrate an incompatible GeCo database. Ordinary native `project.geco.open("coding")` can perform the installed GeCo's supported forward migration; use the manager launch directly, or `project.geco.open("coding", defer_native=True).launch(environment=geco_environment_id)` to obtain a linked handle without opening or migrating the database in the parent. Direct `coder` access remains native. Child startup also verifies actual HTTP readiness; unbound interpreters, missing packages, strict unsupported devices and occupied explicit ports fail with diagnostics rather than silently falling back to the parent. Different launched servers are independently closeable. R3 does not install dependencies or certify real CUDA/MPS hardware.
 
 **Backward compatibility:** Existing scientifically valid Project histories, frozen operators, artifacts, aliases and recoverable checkpoints retain their original scientific semantics. Unknown pre-R0 environment/platform history is not backfilled. Released portable recipe IDs, aliases and historical operation/attempt references remain inspectable; recipe IDs cannot select executors or authorize checkpoint recovery. Old resolved-lock files can still be imported. For unchanged valid observed installations the schema-2 fingerprint encoding remains stable. The unused experimental mixed-fingerprint registry version is deliberately outside this compatibility guarantee.
 
@@ -703,7 +705,7 @@ locked = project.environments.create_specification(
 )
 project.environments.export_specification(locked, "teal-software-lock.json")
 
-# On the receiving computer, with access to the same TeAL source commit:
+# On the receiving computer, with access to the locked TeAL source:
 recipe = project.environments.import_specification("teal-software-lock.json")
 local = project.environments.create_from_specification(recipe)
 project.environments.set_default(local["environment_id"])
