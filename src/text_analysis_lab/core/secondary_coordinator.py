@@ -26,6 +26,9 @@ from text_analysis_lab.core.environments import (
     observe_environment,
 )
 from text_analysis_lab.core.errors import OperatorError
+from text_analysis_lab.core.child_compatibility import (
+    EXECUTION_CONTRACT, ChildCompatibilityError, check_contract, verify_persistence,
+)
 
 if TYPE_CHECKING:
     from text_analysis_lab.core.project import Project
@@ -80,12 +83,7 @@ def _version(message: Mapping[str, Any]) -> None:
 
 
 def _pilot_code_digest() -> str:
-    """Require the code actually implementing this narrow protocol to match.
-
-    TeAL distribution versions alone can hide locally modified installations.
-    This is a conservative R1 pilot compatibility check, not a hash of the
-    parent's scientific dependencies or a generic package-verification scheme.
-    """
+    """Report implementation evidence for diagnostics and historical adapters."""
     digest = hashlib.sha256()
     for name in (
         "text_analysis_lab.core.secondary_coordinator",
@@ -115,21 +113,22 @@ def _probe_payload() -> dict[str, Any]:
         "environment_id": "env_" + fingerprint_observation(observation),
         "observation": observation,
         "pilot_code_sha256": _pilot_code_digest(),
+        "execution_contract": dict(EXECUTION_CONTRACT),
         "teal_version": metadata.version("text-analysis-lab"),
         "observation_schema_version": observation["schema_version"],
         "python_version": list(sys.version_info[:3]),
     }
 
 
-def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> None:
-    _keys(
-        payload,
-        {
+def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> bool:
+    expected = {
             "protocol_version", "kind", "environment_id", "observation",
             "pilot_code_sha256", "teal_version",
             "observation_schema_version", "python_version",
-        },
-    )
+    }
+    if "execution_contract" in payload:
+        expected.add("execution_contract")
+    _keys(payload, expected)
     _version(payload)
     if payload["kind"] != "probe":
         raise SecondaryCoordinatorError("Child returned an unexpected probe response.")
@@ -139,19 +138,10 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
     )
     target = project.environments.get(selected)["observation"]
 
-    # The parent can be degenerate for reasons unrelated to TeAL. Keep the
-    # existing same-version/pilot protocol gate without requiring a parent row.
-    current_id = project.environments.opening_id
-    current_version = (
-        project.environments.get(current_id)["observation"]["teal"]["version"]
-        if current_id is not None
-        else metadata.version("text-analysis-lab")
-    )
     if (payload["teal_version"] != actual["teal"]["version"]
-            or payload["teal_version"] != current_version
             or payload["teal_version"] != target["teal"]["version"]):
         raise SecondaryCoordinatorError(
-            "Incompatible TeAL distribution version in secondary interpreter."
+            "TeAL distribution version disagrees with the selected installed inventory."
         )
     if (payload["observation_schema_version"] != actual["schema_version"]
             or target["schema_version"] != actual["schema_version"]):
@@ -164,12 +154,11 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
         or ".".join(map(str, py)) != actual["python"]["version"]
     ):
         raise SecondaryCoordinatorError("Secondary interpreter has incompatible Python version.")
-    if (not isinstance(payload["pilot_code_sha256"], str)
-            or payload["pilot_code_sha256"] != _pilot_code_digest()):
-        raise SecondaryCoordinatorError(
-            "Incompatible TeAL secondary protocol implementation/source; "
-            "matching package versions alone are insufficient."
-        )
+    try:
+        return check_contract(payload, actual)
+    except ChildCompatibilityError as exc:
+        raise SecondaryCoordinatorError(str(exc)) from exc
+
 
 
 def _run(
@@ -218,6 +207,7 @@ def _run(
 
 def _verified_executable(
     project: Project, selected: str, *, isolated: bool = False,
+    resume: bool = False,
 ) -> Path:
     executable = project.environments.bound_interpreter(selected)
     exit_code, payload, stderr = _run(
@@ -228,7 +218,11 @@ def _verified_executable(
             f"Bound Python interpreter could not import or probe compatible TeAL "
             f"(exit={exit_code}): {stderr}"
         )
-    _check_probe(project, selected, payload)
+    legacy = _check_probe(project, selected, payload)
+    try:
+        verify_persistence(project, selected, legacy=legacy, resume=resume)
+    except ChildCompatibilityError as exc:
+        raise SecondaryCoordinatorError(str(exc)) from exc
     return executable
 
 
@@ -500,7 +494,7 @@ def _delegate(
     *, expected_operation_id: str | None = None, legacy_resume: bool = False,
 ) -> Mapping[str, Any]:
     _validate_request(message)
-    executable = _verified_executable(project, selected)
+    executable = _verified_executable(project, selected, resume=message["kind"] == "resume")
     request_id = message["request_id"]
     try:
         exit_code, response, stderr = _run(executable, "--run", message)
