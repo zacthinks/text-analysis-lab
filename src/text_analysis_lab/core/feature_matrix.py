@@ -36,6 +36,8 @@ def feature_matrix(
     memo: str | None = None,
     alias: Any = None,
     overwrite: bool = False,
+    require_valid_environment: bool = True,
+    _selected_environment_id: str | None = None,
     **params: Any,
 ) -> Mapping[str, Any]:
     """Create an ordinary matrix artifact with an opt-in computed-data provider."""
@@ -64,6 +66,14 @@ def feature_matrix(
     alias_plan = prepare_alias_plan(project, (label,), alias, overwrite=overwrite)
     if alias_plan is not None and alias_plan.reuse:
         return reused_outputs(project, alias_plan)
+    project.environments.refresh_local()
+    if _selected_environment_id is not None:
+        project.environments.require_local_execution(
+            _selected_environment_id, require_valid_environment=require_valid_environment,
+        )
+    project.environments.check_local_validity(
+        require_valid_environment=require_valid_environment,
+    )
 
     if translator.operator_id is None:
         translator.fit_source(source, batch_size=size)
@@ -105,6 +115,7 @@ def feature_matrix(
         operation_id=operation_id, operation_type="translate",
         operator_id=operator_id, status="incomplete",
         environment_id=project.environments.opening_id,
+        platform_id=project.platforms.opening_id,
     )
     project.catalog.add_operation_source(
         operation_id, DEFAULT_SOURCE_LABEL, source.artifact_id

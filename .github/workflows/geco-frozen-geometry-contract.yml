@@ -6,6 +6,8 @@ on:
     paths:
       - "src/text_analysis_lab/translators/geco_frozen_geometry.py"
       - "tests/test_geco_frozen_geometry.py"
+      - "src/text_analysis_lab/core/**"
+      - "src/text_analysis_lab/integrations/**"
       - ".github/workflows/geco-frozen-geometry-contract.yml"
   workflow_dispatch:
     inputs:

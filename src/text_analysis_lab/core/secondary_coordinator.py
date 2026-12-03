@@ -23,9 +23,13 @@ from text_analysis_lab.core.environments import (
     EnvironmentRegistryError,
     fingerprint_observation,
     normalize_environment,
+    normalize_observed,
     observe_environment,
 )
 from text_analysis_lab.core.errors import OperatorError
+from text_analysis_lab.core.child_compatibility import (
+    EXECUTION_CONTRACT, ChildCompatibilityError, check_contract, verify_persistence,
+)
 
 if TYPE_CHECKING:
     from text_analysis_lab.core.project import Project
@@ -80,17 +84,13 @@ def _version(message: Mapping[str, Any]) -> None:
 
 
 def _pilot_code_digest() -> str:
-    """Require the code actually implementing this narrow protocol to match.
-
-    TeAL distribution versions alone can hide locally modified installations.
-    This is a conservative R1 pilot compatibility check, not a hash of the
-    parent's scientific dependencies or a generic package-verification scheme.
-    """
+    """Report implementation evidence for diagnostics and historical adapters."""
     digest = hashlib.sha256()
     for name in (
         "text_analysis_lab.core.secondary_coordinator",
         "text_analysis_lab.core.catalog",
         "text_analysis_lab.core.environments",
+        "text_analysis_lab.core.environment_metadata",
         "text_analysis_lab.core.project",
         "text_analysis_lab.core.translate",
         "text_analysis_lab.translators.text_length",
@@ -114,54 +114,37 @@ def _probe_payload() -> dict[str, Any]:
         "environment_id": "env_" + fingerprint_observation(observation),
         "observation": observation,
         "pilot_code_sha256": _pilot_code_digest(),
+        "execution_contract": dict(EXECUTION_CONTRACT),
         "teal_version": metadata.version("text-analysis-lab"),
         "observation_schema_version": observation["schema_version"],
         "python_version": list(sys.version_info[:3]),
     }
 
 
-def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> None:
-    _keys(
-        payload,
-        {
+def _check_probe(
+    project: Project, selected: str, payload: dict[str, Any], *, operation: str = "translate",
+) -> bool:
+    expected = {
             "protocol_version", "kind", "environment_id", "observation",
             "pilot_code_sha256", "teal_version",
             "observation_schema_version", "python_version",
-        },
-    )
+    }
+    if "execution_contract" in payload:
+        expected.add("execution_contract")
+    _keys(payload, expected)
     _version(payload)
     if payload["kind"] != "probe":
         raise SecondaryCoordinatorError("Child returned an unexpected probe response.")
 
-    # Do not trust the logical identity claimed by a child: reconstruct its
-    # installed metadata fingerprint and validate against the selected record.
-    actual = normalize_environment(payload["observation"])
-    if actual["kind"] != "observed_unlocked":
-        raise SecondaryCoordinatorError("Child must probe its actual installed software.")
-    actual_id = "env_" + fingerprint_observation(actual)
-    if payload["environment_id"] != actual_id:
-        raise EnvironmentRegistryError("Child's claimed environment identity disagrees with its software inventory.")
+    actual = project.environments.verify_observed_executor(
+        selected, payload["observation"], payload["environment_id"],
+    )
     target = project.environments.get(selected)["observation"]
-    if target["kind"] == "observed_unlocked":
-        if actual_id != selected:
-            raise EnvironmentRegistryError(
-                "Installed packages or Python changed in bound secondary interpreter."
-            )
-    elif target["kind"] == "portable_locked":
-        if not project.environments._matches_portable(selected, actual):
-            raise EnvironmentRegistryError(
-                "Child's installed packages, Python or immutable TeAL source do not "
-                "match a declared portable lock realization."
-            )
-    else:
-        raise SecondaryCoordinatorError("Unsupported secondary environment kind.")
 
-    current = project.environments.get(project.environments.opening_id)["observation"]
     if (payload["teal_version"] != actual["teal"]["version"]
-            or payload["teal_version"] != current["teal"]["version"]
             or payload["teal_version"] != target["teal"]["version"]):
         raise SecondaryCoordinatorError(
-            "Incompatible TeAL distribution version in secondary interpreter."
+            "TeAL distribution version disagrees with the selected installed inventory."
         )
     if (payload["observation_schema_version"] != actual["schema_version"]
             or target["schema_version"] != actual["schema_version"]):
@@ -174,12 +157,30 @@ def _check_probe(project: Project, selected: str, payload: dict[str, Any]) -> No
         or ".".join(map(str, py)) != actual["python"]["version"]
     ):
         raise SecondaryCoordinatorError("Secondary interpreter has incompatible Python version.")
-    if (not isinstance(payload["pilot_code_sha256"], str)
-            or payload["pilot_code_sha256"] != _pilot_code_digest()):
-        raise SecondaryCoordinatorError(
-            "Incompatible TeAL secondary protocol implementation/source; "
-            "matching package versions alone are insufficient."
-        )
+    try:
+        return check_contract(payload, actual, operation=operation)
+    except ChildCompatibilityError as exc:
+        raise SecondaryCoordinatorError(str(exc)) from exc
+
+
+
+def _interpreter_context(executable: Path, isolated: bool) -> tuple[list[str], dict[str, str] | None]:
+    # Use the same isolation and import context for protocol, independent
+    # metadata observation and actual execution. Explicit manual bindings
+    # retain their existing non-isolated execution behavior unless requested.
+    cache_root = executable.parent.parent
+    isolated = isolated or any(
+        (cache_root / marker).is_file()
+        for marker in ("managed.json", "external.json", "portable.json")
+    )
+    args = [str(executable)]
+    if isolated:
+        args.append("-I")
+    env = (
+        {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
+        if isolated else None
+    )
+    return args, env
 
 
 def _run(
@@ -190,28 +191,13 @@ def _run(
     timeout: float | None = None,
     isolated: bool = False,
 ) -> tuple[int, dict[str, Any] | None, str]:
-    # A published uv-managed child must use its own site-packages rather than
-    # import the parent's editable TeAL or dependencies through PYTHONPATH.
-    # Older manually bound R1 fixture interpreters retain their original
-    # dependency-sharing behavior.
-    cache_root = executable.parent.parent
-    managed = (
-        (cache_root / "managed.json").is_file()
-        or (cache_root / "external.json").is_file()
-    )
-    isolated = isolated or managed
-    args = [str(executable)]
-    if isolated:
-        args.append("-I")
+    args, env = _interpreter_context(executable, isolated)
     args.extend(["-m", "text_analysis_lab.core.secondary_coordinator", action])
     try:
         result = subprocess.run(
             args, input=None if data is None else _json(data), text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-            env=(
-                {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-                if isolated else None
-            ),
+            env=env,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -226,8 +212,55 @@ def _run(
         return result.returncode, None, result.stderr[-2000:]
 
 
+def _verify_legacy_installed_metadata(
+    project: Project, selected: str, executable: Path,
+    payload: dict[str, Any], *, isolated: bool,
+) -> None:
+    """Independently check raw metadata with the parent's strict observer.
+
+    The legacy protocol projection can omit malformed direct-origin evidence.
+    Do not authorize a legacy writer from its self-reported observation alone.
+    Execute the shared stdlib script, not an import of the child's old parser.
+    The -c wrapper preserves the non-isolated cwd/PYTHONPATH context of -m
+    rather than adding the parent's source directory to the child's sys.path.
+    """
+    args, env = _interpreter_context(executable, isolated)
+    args.extend([
+        "-c", "import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__')",
+        str(Path(__file__).with_name("environment_metadata.py").resolve()),
+    ])
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True, timeout=60, env=env, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        raise SecondaryCoordinatorError(
+            "Unable to independently verify historical child installed metadata."
+        ) from exc
+    if result.returncode != 0:
+        raise SecondaryCoordinatorError(
+            "Historical child installed metadata verification failed "
+            f"(exit={result.returncode}): {result.stderr[-2000:]}"
+        )
+    try:
+        strict = project.environments.verify_observed_executor(
+            selected, _read_json(result.stdout.strip()), payload["environment_id"],
+        )
+        legacy = normalize_observed(payload["observation"])
+    except (EnvironmentRegistryError, SecondaryCoordinatorError) as exc:
+        raise SecondaryCoordinatorError(
+            f"Historical child installed metadata verification failed: {exc}"
+        ) from exc
+    if strict != legacy:
+        raise SecondaryCoordinatorError(
+            "Historical child strict installed metadata disagrees with its protocol observation."
+        )
+
+
 def _verified_executable(
     project: Project, selected: str, *, isolated: bool = False,
+    resume: bool = False, probe_evidence: dict[str, Any] | None = None,
+    operation: str = "translate", operation_id: str | None = None,
 ) -> Path:
     executable = project.environments.bound_interpreter(selected)
     exit_code, payload, stderr = _run(
@@ -238,7 +271,15 @@ def _verified_executable(
             f"Bound Python interpreter could not import or probe compatible TeAL "
             f"(exit={exit_code}): {stderr}"
         )
-    _check_probe(project, selected, payload)
+    legacy = _check_probe(project, selected, payload, operation="resume" if resume else operation)
+    if legacy:
+        _verify_legacy_installed_metadata(project, selected, executable, payload, isolated=isolated)
+    try:
+        verify_persistence(project, selected, legacy=legacy, resume=resume, operation_id=operation_id)
+    except ChildCompatibilityError as exc:
+        raise SecondaryCoordinatorError(str(exc)) from exc
+    if probe_evidence is not None:
+        probe_evidence.update(payload)
     return executable
 
 
@@ -369,10 +410,67 @@ def _refresh_parent(project: Project) -> None:
     project.catalog.close()
 
 
+def _legacy_resume_provenance(
+    project: Project, operation: Mapping[str, Any], selected: str,
+) -> bool:
+    """Recognize historical attribution, never equate NULL with a verified ID."""
+    if (
+        operation["environment_id"] is not None
+        or operation["platform_id"] is not None
+        or operation["coordinator_request_id"] is not None
+    ):
+        return False
+    # A historical operation can have no attempts, or verified attempts from
+    # an earlier recovery. Unknown modern attempts never qualify.
+    return all(
+        project.environments.equivalent_executor_identities(
+            attempt["environment_id"], selected,
+        )
+        for attempt in project.catalog.list_execution_attempts(operation["operation_id"])
+    )
+
+
+def _verify_completed_attempt(
+    project: Project, operation: Mapping[str, Any], selected: str,
+    request_id: str, environment_id: str, platform_id: str,
+    *, legacy_resume: bool = False,
+) -> None:
+    opid = operation["operation_id"]
+    attempts = project.catalog.list_execution_attempts(opid)
+    if not attempts or attempts[-1]["outcome"] != "complete":
+        raise SecondaryCoordinatorError("Missing completed child execution attempt.")
+    attempt = attempts[-1]
+    correlated = project.catalog.operation_for_attempt_request(request_id)
+    if (
+        attempt["operation_id"] != opid
+        or attempt["coordinator_request_id"] != request_id
+        or correlated is None or correlated["operation_id"] != opid
+    ):
+        raise SecondaryCoordinatorError("Child execution attempt request correlation mismatch.")
+    if (
+        attempt["environment_id"] != environment_id
+        or attempt["platform_id"] != platform_id
+        or not project.environments.equivalent_executor_identities(selected, environment_id)
+        or not isinstance(platform_id, str)
+        or project.platforms.get(platform_id) is None
+    ):
+        raise SecondaryCoordinatorError("Child execution attempt provenance mismatch.")
+    if legacy_resume:
+        if not _legacy_resume_provenance(project, operation, selected):
+            raise SecondaryCoordinatorError("Historical operation provenance changed during resume.")
+    elif not project.environments.equivalent_executor_identities(
+        selected, operation["environment_id"],
+    ):
+        raise SecondaryCoordinatorError(
+            "Executed operation has incorrect environment provenance."
+        )
+
+
 def _return_artifacts(
     project: Project, selected: str, response: dict[str, Any],
     request_id: str, *, expected_operation_id: str | None = None,
     requested_alias: str | None = None, overwrite: bool = False,
+    legacy_resume: bool = False,
 ) -> Mapping[str, Any]:
     _keys(response, {
         "protocol_version", "kind", "request_id", "status", "operation_id",
@@ -402,23 +500,11 @@ def _return_artifacts(
     if operation["status"] != "complete":
         raise SecondaryCoordinatorError("Secondary result references an incomplete operation.")
     if result_kind == "executed":
-        # The executor's actual platform, including a different resume host,
-        # comes from the child attempt. Never substitute the parent platform.
-        attempts = project.catalog.list_execution_attempts(opid)
-        if not attempts or attempts[-1]["outcome"] != "complete":
-            raise SecondaryCoordinatorError("Missing completed child execution attempt.")
-        if (attempts[-1]["environment_id"] != response["environment_id"]
-                or attempts[-1]["platform_id"] != response["platform_id"]
-                or project.platforms.get(response["platform_id"]) is None):
-            raise SecondaryCoordinatorError("Child execution attempt provenance mismatch.")
-        # Only the selected child may create an operation for this request.
-        # A resume executes an existing B operation, not a new one.
-        if not project.environments.equivalent_executor_identities(
-            selected, operation["environment_id"],
-        ):
-            raise SecondaryCoordinatorError(
-                "Executed operation has incorrect environment provenance."
-            )
+        _verify_completed_attempt(
+            project, operation, selected, request_id,
+            response["environment_id"], response["platform_id"],
+            legacy_resume=legacy_resume and expected_operation_id is not None,
+        )
         if expected_operation_id is None and operation["coordinator_request_id"] != request_id:
             raise SecondaryCoordinatorError("Secondary operation request correlation mismatch.")
     else:
@@ -462,10 +548,13 @@ def _return_artifacts(
 
 def _delegate(
     project: Project, selected: str, message: dict[str, Any],
-    *, expected_operation_id: str | None = None,
+    *, expected_operation_id: str | None = None, legacy_resume: bool = False,
 ) -> Mapping[str, Any]:
     _validate_request(message)
-    executable = _verified_executable(project, selected)
+    executable = _verified_executable(
+        project, selected, resume=message["kind"] == "resume",
+        operation_id=expected_operation_id,
+    )
     request_id = message["request_id"]
     try:
         exit_code, response, stderr = _run(executable, "--run", message)
@@ -515,6 +604,7 @@ def _delegate(
     return _return_artifacts(
         project, selected, response, request_id,
         expected_operation_id=expected_operation_id,
+        legacy_resume=legacy_resume,
         requested_alias=None if settings is None else settings["alias"],
         overwrite=False if settings is None else settings["overwrite"],
     )
@@ -583,7 +673,15 @@ def delegate_resume(
         "scientific_state": None, "source_ids": None,
         "settings": None, "operation_id": operation_id,
     }
-    return _delegate(project, selected, message, expected_operation_id=operation_id)
+    legacy_resume = _legacy_resume_provenance(project, row, selected)
+    if row["environment_id"] is None and not legacy_resume:
+        raise SecondaryCoordinatorError(
+            "Cannot resume a checkpoint with unknown execution environment identity."
+        )
+    return _delegate(
+        project, selected, message, expected_operation_id=operation_id,
+        legacy_resume=legacy_resume,
+    )
 
 
 def _child_run(message: dict[str, Any]) -> dict[str, Any]:
@@ -593,20 +691,15 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
 
     with Project.open(message["project_path"]) as project:
         selected = message["environment_id"]
-        specification = project.environments.get(selected)["observation"]
         observed = normalize_environment(observe_environment())
-        if specification["kind"] == "portable_locked":
-            # Revalidate in the actual child process and explicitly associate
-            # its observed inventory with the portable identity before writing.
-            project.environments.verify_current_portable(selected)
-        elif "env_" + fingerprint_observation(observed) != selected:
-            raise EnvironmentRegistryError(
-                "Child's installed software differs from the selected observed environment."
-            )
+        project.environments.verify_observed_executor(
+            selected, observed, "env_" + fingerprint_observation(observed),
+        )
         if not project.environments.is_current_interpreter(selected):
             raise EnvironmentRegistryError(
                 "Child's verified opening environment does not match requested environment."
             )
+        legacy_resume = False
         if message["kind"] == "resume":
             opid = message["operation_id"]
             op = project.catalog.get_operation(opid)
@@ -622,6 +715,11 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
             }):
                 raise SecondaryCoordinatorError(
                     "Only TextLength operations under the selected software environment can resume."
+                )
+            legacy_resume = _legacy_resume_provenance(project, op, selected)
+            if op["environment_id"] is None and not legacy_resume:
+                raise SecondaryCoordinatorError(
+                    "Cannot resume a checkpoint with unknown execution environment identity."
                 )
             outputs = project.resume_operation(
                 opid, _coordinator_request_id=message["request_id"],
@@ -660,15 +758,21 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
                     "Child returned an operation without matching request correlation."
                 )
             result_kind = "reused"
-        if operation["status"] != "complete" or (
-            result_kind == "executed"
-            and not project.environments.equivalent_executor_identities(
-                operation["environment_id"], project.environments.opening_id,
+        if operation["status"] != "complete":
+            raise SecondaryCoordinatorError("Child operation did not complete.")
+        output_ids = {k: v.artifact_id for k, v in outputs.items()}
+        if result_kind == "executed":
+            _verify_completed_attempt(
+                project, operation, selected, message["request_id"],
+                project.environments.opening_id, project.platforms.opening_id,
+                legacy_resume=legacy_resume,
             )
-        ):
-            raise SecondaryCoordinatorError(
-                "Child operation did not complete with its executor provenance."
-            )
+            recorded = {
+                row["output_label"]: row["artifact_id"]
+                for row in project.catalog.operation_outputs(opid)
+            }
+            if not output_ids or output_ids != recorded:
+                raise SecondaryCoordinatorError("Child output artifact IDs disagree with catalog.")
         return {
             "protocol_version": PROTOCOL_VERSION, "kind": "result",
             "request_id": message["request_id"], "status": "complete",
@@ -678,7 +782,7 @@ def _child_run(message: dict[str, Any]) -> dict[str, Any]:
                 else operation["platform_id"]
             ),
             "result_kind": result_kind,
-            "output_artifact_ids": {k: v.artifact_id for k, v in outputs.items()},
+            "output_artifact_ids": output_ids,
         }
 
 

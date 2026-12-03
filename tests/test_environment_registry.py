@@ -29,7 +29,7 @@ def observation(label: str, *, package_version: str = "1", name: str = "sample")
         "kind": "observed_unlocked",
         "python": {"implementation": "cpython", "version": "3.11.0"},
         "teal": {"version": "0.12.2"},
-        "distributions": [{"name": name, "version": package_version}, {"name": "teal", "version": label}],
+        "distributions": [{"name": name, "version": package_version}, {"name": "text-analysis-lab", "version": "0.12.2"}, {"name": "probe", "version": str(ord(label))}],
     }
 
 
@@ -227,15 +227,25 @@ def test_direct_urls_are_sanitized_without_reading_local_sources(tmp_path):
     }
     (source / "module.py").write_text("x = 2\n", encoding="utf-8")
     assert env_module._distribution_record(local) == first
-    remote = env_module._distribution_record(FakeDistribution(json.dumps({
+    archive = env_module._distribution_record(FakeDistribution(json.dumps({
         "url": "https://user:secret@example.test/archive.whl?token=private",
         "archive_info": {"hashes": {"sha256": "b" * 64}},
+    })))
+    vcs = env_module._distribution_record(FakeDistribution(json.dumps({
+        "url": "https://user:secret@example.test/repo?token=private",
         "vcs_info": {"vcs": "git", "commit_id": "a" * 40},
     })))
-    assert "secret" not in json.dumps(remote)
-    assert "token" not in json.dumps(remote)
-    assert remote["archive_sha256"] == "b" * 64
-    assert remote["vcs_commit"] == "a" * 40
+    for remote in (archive, vcs):
+        assert "secret" not in json.dumps(remote)
+        assert "token" not in json.dumps(remote)
+    assert archive == {
+        "name": "local-test", "version": "1.0", "direct_install": True,
+        "archive_sha256": "b" * 64,
+    }
+    assert vcs == {
+        "name": "local-test", "version": "1.0", "direct_install": True,
+        "vcs": "git", "vcs_commit": "a" * 40,
+    }
 
 
 def test_observe_installed_inventory_and_ignore_model_and_json_files(
@@ -434,3 +444,48 @@ def test_real_independent_venv_opening_is_a_distinct_observation(tmp_path, monke
     with Project.open(project_path) as project:
         assert project.environments.get(child_id)["environment_id"] == child_id
         assert project.environments.default["environment_id"] == parent_id
+
+
+def test_strict_observation_registration_and_executor_verification(tmp_path, simulated):
+    from text_analysis_lab.core.environments import InvalidEnvironmentError
+    with Project.create(tmp_path / "strict", "strict") as project:
+        actual = simulated["value"]
+        original = project.environments.opening_id
+        assert project.environments.register_observed(actual) == original
+        assert project.environments.verify_observed_executor(original, actual, original) == env_module.normalize_environment(actual)
+        bad = json.loads(json.dumps(actual))
+        bad["distributions"].append({"name": "SAMPLE", "version": "99"})
+        with pytest.raises(InvalidEnvironmentError, match="Conflicting"):
+            project.environments.register_observed(bad)
+        assert len(project.environments.list()) == 1
+        bad = json.loads(json.dumps(actual))
+        bad["teal"]["version"] = "9"
+        with pytest.raises(InvalidEnvironmentError, match="disagrees"):
+            project.environments.register_observed(bad)
+        changed = observation("B")
+        changed_id = project.environments.register_observed(changed)
+        assert changed_id != original
+        with pytest.raises(env_module.EnvironmentRegistryError, match="claimed"):
+            project.environments.verify_observed_executor(original, changed, original)
+        with pytest.raises(env_module.EnvironmentRegistryError, match="changed"):
+            project.environments.verify_observed_executor(original, changed, changed_id)
+        absent = json.loads(json.dumps(actual))
+        absent["distributions"] = [r for r in absent["distributions"] if r["name"] != "text-analysis-lab"]
+        absent["teal"]["version"] = "0+unknown"
+        assert project.environments.register_observed(absent) not in {original, changed_id}
+        assert len(project.environments.list()) == 3
+
+
+def test_same_version_metadata_records_keep_legacy_inventory_hash(tmp_path, simulated):
+    actual = simulated["value"]
+    original = env_module.fingerprint_observation(actual)
+    actual["distributions"].append({
+        "name": "text-analysis-lab", "version": "0.12.2",
+        "direct_install": True, "editable": True, "local_install": True,
+    })
+    legacy_digest = env_module.fingerprint_observation(actual)
+    assert legacy_digest != original
+    assert env_module.normalize_observed(actual) == env_module.normalize_environment(actual)
+    with Project.create(tmp_path / "editable", "editable") as project:
+        assert project.environments.opening_id == "env_" + legacy_digest
+        assert len(project.environments.default["observation"]["distributions"]) == 4

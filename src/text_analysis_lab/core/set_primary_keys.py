@@ -334,6 +334,7 @@ def set_primary_keys(
         operator_id=operator_id,
         status="incomplete",
         environment_id=project.environments.opening_id,
+        platform_id=project.platforms.opening_id,
     )
     project.catalog.add_operation_source(
         operation_id, DEFAULT_SOURCE_LABEL, artifact.artifact_id

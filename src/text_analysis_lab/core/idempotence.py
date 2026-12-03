@@ -53,6 +53,45 @@ class AliasPlan:
         )
 
 
+def aliases_present_for_reuse(project: Project, alias: AliasSpec) -> bool:
+    """Check existence before invoking translator hooks in a strict invalid session.
+
+    This is not a substitute for prepare_alias_plan: the actual declared output
+    labels must still be checked before returning a complete bundle.
+    """
+    if isinstance(alias, str):
+        aliases = [alias]
+    elif isinstance(alias, Mapping):
+        aliases = [str(value) for value in alias.values()]
+    else:
+        return False
+    if not aliases:
+        return False
+    if len(set(aliases)) != len(aliases):
+        raise AliasBundleError("Each output must use a distinct artifact alias.")
+    existing = []
+    missing = []
+    for name in aliases:
+        project.catalog.validate_artifact_alias(name)
+        try:
+            artifact = project.get_artifact(name)
+        except ArtifactNotFoundError:
+            missing.append(name)
+        else:
+            artifact.require_complete()
+            existing.append(artifact.artifact_id)
+    if existing and missing:
+        raise AliasBundleError(
+            "Aliased output bundle is only partially present. TeAL will not execute "
+            "or overwrite a partial bundle."
+        )
+    if len(set(existing)) != len(existing):
+        raise AliasBundleError(
+            "Multiple requested output aliases currently resolve to the same artifact."
+        )
+    return bool(existing)
+
+
 def prepare_alias_plan(
     project: Project,
     output_labels: Sequence[str],

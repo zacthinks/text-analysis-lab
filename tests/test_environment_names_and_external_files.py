@@ -338,6 +338,8 @@ def fake_external(tmp_path, monkeypatch):
             executable.parent.mkdir(parents=True, exist_ok=True)
             executable.write_bytes(b"fake-python")
             executable.chmod(0o755)
+        if args[:2] == ["uv", "export"]:
+            return "example==9\n"
         return ""
 
     monkeypatch.setattr(managed_environments, "_run_command", command)
@@ -380,8 +382,10 @@ def test_uv_lock_install_keeps_external_portability_separate(project, tmp_path, 
     lock = tmp_path / "uv.lock"
     lock.write_text(
         'version = 1\nrequires-python = ">=3.11"\n'
-        '[[package]]\nname = "example"\nversion = "0.1.0"\n'
-        'source = { virtual = "." }\n',
+        '[[package]]\nname = "external-example"\nversion = "0.1.0"\n'
+        'source = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\n'
+        'source = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
     )
     planned = project.environments.plan_from_file(lock, python="3.11.15")
@@ -393,7 +397,7 @@ def test_uv_lock_install_keeps_external_portability_separate(project, tmp_path, 
     assert any(c[:2] == ["uv", "sync"] and "--frozen" in c for c in calls)
     cache_root = managed_environments._cache_root()
     generated = next(cache_root.glob("*/source/pyproject.toml"))
-    assert 'name = "example"' in generated.read_text()
+    assert 'name = "external-example"' in generated.read_text()
     assert 'requires-python = ">=3.11"' in generated.read_text()
     assert project.environments.get("Experiment")["kind"] == "observed_unlocked"
     assert project.environments.get("Experiment")["sources"][0]["specification_kind"] == "external_uv_lock"
@@ -428,8 +432,10 @@ def test_unnamed_python_uses_lock_constraint(project, tmp_path, fake_external):
     lock = tmp_path / "uv.lock"
     lock.write_text(
         'version = 1\nrequires-python = ">=3.11"\n'
-        '[[package]]\nname = "example"\nversion = "0.1.0"\n'
-        'source = { virtual = "." }\n',
+        '[[package]]\nname = "external-example"\nversion = "0.1.0"\n'
+        'source = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\n'
+        'source = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
     )
     result = project.environments.create_from_file(lock)
@@ -442,8 +448,10 @@ def test_explicit_python_conflict_with_lock_fails_before_install(project, tmp_pa
     lock = tmp_path / "uv.lock"
     lock.write_text(
         'version = 1\nrequires-python = ">=3.12"\n'
-        '[[package]]\nname = "example"\nversion = "0.1.0"\n'
-        'source = { virtual = "." }\n',
+        '[[package]]\nname = "external-example"\nversion = "0.1.0"\n'
+        'source = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\n'
+        'source = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
     )
     with pytest.raises(managed_environments.ManagedEnvironmentError, match="conflicts"):
@@ -619,3 +627,180 @@ def test_real_external_uv_and_freeze_on_current_platform(tmp_path, monkeypatch):
         assert reopened.environments.get("LEGACY")["environment_id"] == requirement["environment_id"]
         assert reopened.environments.get("EXPERIMENT")["environment_id"] == uv_lock["environment_id"]
         assert reopened.environments.bound_interpreter("Legacy").is_file()
+
+
+def test_companion_import_verifies_before_readiness(project, tmp_path, fake_external, monkeypatch):
+    from text_analysis_lab.core import environment_interchange as interchange
+
+    root, calls = fake_external
+    source = interchange.export_observation(
+        _observation("9", teal=False), tmp_path / "export", format="requirements",
+    )
+    plan = project.environments.plan_from_file(source)
+    assert plan["python"] == "3.11.15"
+    assert plan["metadata_sha256"]
+    before = len(project.environments.list())
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: _observation("10", teal=False))
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="exact exported version"):
+        project.environments.create_from_file(source)
+    assert len(project.environments.list()) == before
+    assert not list(root.glob("*/external.json"))
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: _observation("9", teal=False))
+    first = project.environments.create_from_file(source)
+    assert first["source"]["metadata_sha256"] == plan["metadata_sha256"]
+    assert first["python"] == "3.11.15"
+    assert any(c[:2] == ["uv", "venv"] and c[-2:] == ["--python", "3.11.15"] for c in calls)
+    cached_companion = next(root.glob("*/source/environment.json"))
+    cached_companion.write_text("{}")
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="metadata changed"):
+        project.environments.create_from_file(source)
+
+
+def test_retained_lock_export_from_verified_cache(project, tmp_path, fake_external):
+    from text_analysis_lab.core import environment_interchange as interchange
+
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        'version = 1\nrequires-python = ">=3.11"\n'
+        '[[package]]\nname = "root"\nversion = "0.1.0"\nsource = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\n'
+        'source = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+    created = project.environments.create_from_file(lock, python="3.11.15")
+    observed = project.environments.get(created["environment_id"])["observation"]
+    exported = external_environments.export_cached_lock(observed, tmp_path / "retained")
+    assert exported.read_bytes() == lock.read_bytes()
+    companion = interchange.parse_companion(
+        (exported.parent / "environment.json").read_bytes(), exported.read_bytes(), is_lock=True,
+    )
+    assert companion["relationship"] == "retained_original_lock"
+    assert project.environments.create_from_file(exported)["environment_id"] == created["environment_id"]
+
+
+def test_external_probe_uses_strict_metadata_without_teal(tmp_path):
+    import subprocess
+    import sys
+    import venv
+    from text_analysis_lab.core import external_environments
+    from text_analysis_lab.core import managed_environments
+
+    target = tmp_path / "external-probe"
+    venv.EnvBuilder(with_pip=False).create(target)
+    executable = managed_environments._interpreter(target)
+    site = subprocess.check_output(
+        [str(executable), "-I", "-c", "import site; print(site.getsitepackages()[0])"],
+        text=True,
+    ).strip()
+    from pathlib import Path
+    dist = Path(site) / "probe_pkg-1.0.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: probe-pkg\nVersion: 1.0\n",
+        encoding="utf-8",
+    )
+    baseline = external_environments._probe(executable, None)
+    assert baseline["teal"]["version"] == "0+unknown"
+    assert {"name": "probe-pkg", "version": "1.0"} in baseline["distributions"]
+    bad = dist / "direct_url.json"
+    bad.write_text('{"url":"https://user:secret@example.org/pkg", "vcs_info":{}}', encoding="utf-8")
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="VCS|metadata") as error:
+        external_environments._probe(executable, None)
+    assert "secret" not in str(error.value)
+    bad.unlink()
+    assert external_environments._probe(executable, None) == baseline
+
+
+def test_export_current_and_historical_selectors(project, tmp_path, fake_external, monkeypatch):
+    source = tmp_path / "requirements.txt"
+    source.write_text("example==9\n", encoding="utf-8")
+    historical = project.environments.create_from_file(source, name="Historical")
+    project.environments.set_default("Historical")
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: pytest.fail("export must not execute historical interpreter"))
+    current = project.environments.export(tmp_path / "current", format="requirements")
+    assert current.read_bytes() == b"example==1\ntext-analysis-lab==0.12.2\n"
+    historical_file = project.environments.export(
+        tmp_path / "historical", environment="historical", format="pip-freeze",
+    )
+    assert historical_file.read_bytes() == b"example==9\n"
+    assert project.environments.default["environment_id"] == historical["environment_id"]
+    assert len(project.environments.list()) == 2
+
+
+def test_historical_retained_lock_without_interpreter(project, tmp_path, fake_external, monkeypatch):
+    source = tmp_path / "uv.lock"
+    source.write_text(
+        'version = 1\nrequires-python = ">=3.11"\n'
+        '[[package]]\nname = "root"\nversion = "0.1.0"\nsource = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+    created = project.environments.create_from_file(source, name="Old", python="3.11.15")
+    exe = project.environments.bound_interpreter(created["environment_id"])
+    exe.unlink()
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: pytest.fail("historical export must not probe"))
+    exported = project.environments.export(tmp_path / "retained", environment="old")
+    assert exported.read_bytes() == source.read_bytes()
+    metadata = json.loads((exported.parent / "environment.json").read_bytes())
+    assert metadata["relationship"] == "retained_historical_lock"
+    # A changed retained source must not be published as the original lock.
+    cached = next(fake_external[0].glob("*/source/uv.lock"))
+    cached.write_bytes(cached.read_bytes() + b"\n")
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="historical recipe"):
+        project.environments.export(tmp_path / "bad", environment="old")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_retained_export_tries_other_exact_candidates(project, tmp_path, fake_external):
+    root, _ = fake_external
+    first = tmp_path / "uv.lock"
+    content = (
+        'version = 1\nrequires-python = ">=3.11"\n'
+        '[[package]]\nname = "root"\nversion = "0.1.0"\nsource = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\nsource = { registry = "https://pypi.org/simple" }\n'
+    )
+    first.write_text(content, encoding="utf-8")
+    result = project.environments.create_from_file(first, python="3.11.15")
+    second = tmp_path / "alternate.lock"
+    second.write_text(content + "# alternate\n", encoding="utf-8")
+    assert project.environments.create_from_file(second, python="3.11.15")["environment_id"] == result["environment_id"]
+    candidates = sorted(root.glob("*/source/uv.lock"))
+    candidates[0].write_bytes(b"invalid")
+    observed = project.environments.get(result["environment_id"])["observation"]
+    exported = external_environments.export_cached_lock(observed, tmp_path / "alternate")
+    assert exported.read_bytes() == candidates[1].read_bytes()
+
+
+@pytest.mark.parametrize("format", ["requirements", "pip-freeze"])
+def test_snapshot_extra_package_rolls_back_before_registration(
+    project, tmp_path, fake_external, monkeypatch, format,
+):
+    from text_analysis_lab.core import environment_interchange as interchange
+
+    original = _observation("9", teal=False)
+    source = interchange.export_observation(original, tmp_path / "snapshot", format=format)
+    extra = _observation("9", teal=False)
+    extra["distributions"].append({"name": "transitive", "version": "2"})
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: extra)
+    before = project.environments.list()
+    root, _ = fake_external
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="outside the exported snapshot: transitive"):
+        project.environments.create_from_file(source, name="Snapshot")
+    assert project.environments.list() == before
+    assert not list(root.glob("*/external.json"))
+    assert not list(root.glob("*/source"))
+    assert project.environments._interpreter_bindings == {}
+
+    # Ordinary unaccompanied requirements remain a recipe, not a full snapshot.
+    ordinary = tmp_path / "ordinary.txt"
+    ordinary.write_bytes(b"example==9\n")
+    result = project.environments.create_from_file(ordinary, python="3.11.15")
+    row = project.environments.get(result["environment_id"])
+    assert row["observation"] == environments.normalize_observed(extra)
+    assert len(project.environments.list()) == len(before) + 1
+
+    # The exact exported set succeeds and receives its own observed identity.
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: original)
+    exact = project.environments.create_from_file(source, name="Snapshot")
+    assert exact["environment_id"] != result["environment_id"]
+    assert project.environments.get("Snapshot")["observation"] == environments.normalize_observed(original)

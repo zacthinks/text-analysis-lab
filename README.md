@@ -10,7 +10,7 @@ For the broader motivation, architecture, and current project overview, see the 
 
 ## Software environments, execution platforms, and GeCo
 
-TeAL now keeps **software environments** and **execution platforms** in separate, durable registries. An environment is an observed/unlocked Python and installed-package inventory or a verified portable-resolved specification. A platform is a privacy-limited observation of OS, architecture and available accelerator/driver information; it is **not** a target to provision. Each new scientific operation records its actual environment and platform. Historical pre-registry operations retain unknown references, not fabricated metadata.
+TeAL now keeps **software environments** and **execution platforms** in separate, durable registries. An environment identifies the actual observed Python and installed-package inventory. Installation recipes, including portable locks, do not establish executor identity. A platform is a privacy-limited observation of OS, architecture and available accelerator/driver information; it is **not** a target to provision. Each new scientific operation records its actual environment and platform. Historical pre-registry operations retain unknown references, not fabricated metadata.
 
 ~~~python
 from text_analysis_lab import Project
@@ -25,6 +25,38 @@ platforms = project.platforms.list()
 
 The opening interpreter is the active default for each **open Project instance**. Changing it with `project.environments.set_default(environment_id)` affects subsequent work, not the running notebook interpreter, already-running GeCo sessions, or future reopened Project instances. An explicit `environment=` per call overrides the default for only that call. Local executable paths and cached installations are not stored in portable Project manifests.
 
+### Invalid installed-package metadata
+
+By default, project creation/opening and every artifact-producing operation require
+a valid observation of the Python installation. If an installed distribution has
+missing, unreadable or malformed metadata, TeAL reports the offending metadata
+directory and stops. Repair/reinstall the affected distribution using the active
+interpreter's package manager, recreate the environment, or select a valid
+registered executor where cross-interpreter execution is supported.
+
+If access to a project is necessary before repairing the installation, opt out
+explicitly:
+
+~~~python
+project = Project.open("my-project", require_valid_environment=False)
+# A separate, explicit permission is required for new local scientific work.
+result = project.translate(
+    TextLength({"text": "words"}), documents,
+    require_valid_environment=False,
+)["output"]
+~~~
+
+These permissions apply to each invocation; they are not stored as project policy.
+An invalid local installation has no software fingerprint or registry entry:
+`project.environments.opening_id` and the implicit default may be `None`.
+An explicitly permitted operation records unknown (SQL NULL) software provenance
+but retains its actual execution platform. A valid observation is still recorded
+when available, even if an opt-out is supplied. Existing artifact reads and
+idempotent alias reuse do not create new operations or rewrite provenance.
+The opt-out does not authorize an invalid selected interpreter, or unsafe
+checkpoint recovery with unknown software identity. Installed metadata is not
+a cryptographic verification of every installed package byte.
+
 ### Cross-interpreter execution
 
 Normal local translations preserve the existing execution path. For a distinct, verified registered Python interpreter, TeAL currently supports **built-in TextLength only**, with its documented supported arguments and compatible resume operations. The entire operation is delegated to one secondary TeAL process; its Dask workers use that process's Python interpreter. There is no Python-object pickle transport between environments and no general cross-interpreter translator or Pipeline support.
@@ -38,6 +70,8 @@ result = project.translate(
 )["output"]
 ~~~
 
+The selected child need not have the parent's TeAL version or source commit. TeAL checks its actual registered inventory, the supported operation protocol and persistence contract. Historical TeAL 0.13/0.14 children have a narrowly supported compatibility path for built-in TextLength; recovery requires a checkpoint with known matching observed-executor provenance and compatible durable state. A historical child that could adopt a portable recipe identity is refused before execution. Other unsupported contracts fail explicitly rather than falling back to the parent.
+
 The original environment/platform references on a persisted operation remain its historical provenance. `project.execution_attempts(operation_id)` records additional attempts. Device/backend constraints saved in frozen operators remain authoritative; a change in platform observation alone does not automatically prohibit CPU-compatible resume, but software metadata matching alone cannot guarantee native checkpoint portability.
 
 ### Explicit uv-managed environments
@@ -50,7 +84,7 @@ created = project.environments.create(teal_extras=["parallel"], gpu="auto")
 project.environments.set_default(created["environment_id"])
 ~~~
 
-These managed installations are truthfully recorded as **observed/unlocked**, not falsely declared cross-platform locked. For Torch-related extras, `gpu="auto"` prefers usable verified GPU execution but permits CPU fallback; `gpu=True` requires a working accelerator, while `gpu=False` chooses the supported CPU setup. No OS drivers, CUDA Toolkit, or scientific model weights are silently installed. The parent interpreter is not modified.
+These managed installations are recorded as actual observed inventories, independently of how they were provisioned. For Torch-related extras, `gpu="auto"` prefers usable verified GPU execution but permits CPU fallback; `gpu=True` requires a working accelerator, while `gpu=False` chooses the supported CPU setup. No OS drivers, CUDA Toolkit, or scientific model weights are silently installed. The parent interpreter is not modified. An explicit full Git commit via `teal=` selects that immutable source; cache rediscovery validates the installation against its original recorded request and fingerprint, not the current parent source. For a different commit the installed version and extras are verified against the selected source.
 
 ### Portable resolved specifications
 
@@ -60,16 +94,15 @@ The separately supported `create_specification()` path resolves a conditional `u
 resolved = project.environments.create_specification(
     teal_extras=["parallel"], gpu=False
 )
-portable_id = resolved["environment_id"]
-project.environments.export_specification(portable_id, "software-lock.json")
+project.environments.export_specification(resolved, "software-lock.json")
 
-# In a recipient Project with compatible immutable TeAL source:
-received_id = recipient.environments.import_specification("software-lock.json")
-installation = recipient.environments.create_from_specification(received_id)
-recipient.environments.set_default(received_id)
+# In a recipient Project:
+recipe = recipient.environments.import_specification("software-lock.json")
+installation = recipient.environments.create_from_specification(recipe)
+recipient.environments.set_default(installation["environment_id"])
 ~~~
 
-Import **validates and registers**, but does not install. Reconstruction is an explicit action and rejects unavailable exact Python versions or unsupported target resolutions. A matching portable ID can span compatible Linux/Windows installations while each host has different observed platform/installed-wheel provenance. Installation verifies lock-compatible installed distributions and source metadata; it does **not** prove identical wheel bytes, floating-point results, native checkpoint compatibility, or automatically transfer downloaded scientific models.
+Import validates and returns a recipe without installing or registering an environment. Reconstruction explicitly installs and verifies the selected resolution, returning the observed environment ID. The same recipe may result in different observed software IDs on different platforms; matching installed inventories reuse the same observed ID. Installation verifies lock-compatible installed distributions and source metadata; it does **not** prove identical wheel bytes, floating-point results, native checkpoint compatibility, or automatically transfer downloaded scientific models.
 
 ### Linked GeCo launch in a selected interpreter
 
@@ -91,9 +124,9 @@ focus_server = project.geco.launch_focus(
 focus_server.close()
 ~~~
 
-When `environment` is omitted, the Project instance's current default is used. Child startup probes installed TeAL and GeCo compatibility and actual HTTP readiness; unbound interpreters, missing packages, strict unsupported devices and occupied explicit ports fail with diagnostics rather than silently falling back to the parent. Different launched servers are independently closeable. R3 does not install dependencies or certify real CUDA/MPS hardware.
+When `environment` is omitted, the Project instance's current default is used. A child may use a different compatible TeAL or GeCo version. The launch verifies the selected child's supported protocol and actual linked workspace and database schemas before it opens the workspace. A child launch does not migrate an incompatible GeCo database. Ordinary native `project.geco.open("coding")` can perform the installed GeCo's supported forward migration; use the manager launch directly, or `project.geco.open("coding", defer_native=True).launch(environment=geco_environment_id)` to obtain a linked handle without opening or migrating the database in the parent. Direct `coder` access remains native. Child startup also verifies actual HTTP readiness; unbound interpreters, missing packages, strict unsupported devices and occupied explicit ports fail with diagnostics rather than silently falling back to the parent. Different launched servers are independently closeable. R3 does not install dependencies or certify real CUDA/MPS hardware.
 
-**Backward compatibility:** Existing scientifically valid Project histories, frozen operators, artifacts, aliases and recoverable checkpoints retain their original scientific semantics. Unknown pre-R0 environment/platform history is not backfilled. The unused experimental mixed-fingerprint registry version is deliberately outside this compatibility guarantee.
+**Backward compatibility:** Existing scientifically valid Project histories, frozen operators, artifacts, aliases and recoverable checkpoints retain their original scientific semantics. Unknown pre-R0 environment/platform history is not backfilled. Released portable recipe IDs, aliases and historical operation/attempt references remain inspectable; recipe IDs cannot select executors or authorize checkpoint recovery. Old resolved-lock files can still be imported. For unchanged valid observed installations the schema-2 fingerprint encoding remains stable. The unused experimental mixed-fingerprint registry version is deliberately outside this compatibility guarantee.
 
 ## What TeAL supports
 
@@ -698,26 +731,25 @@ Use `Project.from_keyed_frame(...)` when external measurements attach new column
 
 A TeAL Project can freeze a **software specification** and share it without
 requiring collaborators to reproduce its host operating system, device, drivers,
-or local virtual-environment paths. A portable ID identifies the frozen
-resolved specification; the Project separately records each verified installed
-realization and the actual execution platform.
+or local virtual-environment paths. A recipe digest identifies the frozen
+resolution, not an executor. The Project records only actual observed installations
+for new environment identities and retains the actual execution platform separately.
 
 ```python
 # On the originating computer, from a clean, committed TeAL Git checkout:
 locked = project.environments.create_specification(
     teal_extras=["parallel"], gpu=False,
 )
-portable_id = locked["environment_id"]
-project.environments.export_specification(portable_id, "teal-software-lock.json")
+project.environments.export_specification(locked, "teal-software-lock.json")
 
-# On the receiving computer, with access to the same TeAL source commit:
-portable_id = project.environments.import_specification("teal-software-lock.json")
-local = project.environments.create_from_specification(portable_id)
-project.environments.set_default(portable_id)
+# On the receiving computer, with access to the locked TeAL source:
+recipe = project.environments.import_specification("teal-software-lock.json")
+local = project.environments.create_from_specification(recipe)
+project.environments.set_default(local["environment_id"])
 ```
 
-`import_specification()` validates and records a specification **without
-installing packages or executing downloaded code**. Reconstruction is a separate
+`import_specification()` validates and returns a recipe **without
+installing packages, executing downloaded code or registering an environment**. Reconstruction is a separate
 explicit operation: `create_from_specification()` uses a frozen `uv.lock`,
 verifies the exact Python patch and immutable TeAL Git origin, compares installed
 package metadata to the applicable locked resolution, and binds a verified
@@ -733,8 +765,7 @@ scientific results, locally rebuilt wheel bytes or cross-accelerator numerical
 equivalence. Scientific model weights and other external resources remain under
 their own provenance contracts. The older
 `project.environments.create(..., gpu="auto")` continues to create verified
-**observed/unlocked** installations until richer GPU portable resolutions can
-be substantiated.
+observed installations; GPU provisioning remains independent of the legacy CPU-only lock profile.
 
 ### Apple Silicon MPS linked-workspace example
 
@@ -763,7 +794,7 @@ The name `MPS` is a convenient project-local alias, not an accelerator setting b
 ## Named environments and external dependency files
 
 Names are project-local aliases: they do not affect immutable software
-fingerprints, portable lock identity, operation history or execution-platform
+fingerprints, historical recipe records, operation history or execution-platform
 provenance. **Every registered environment has a persisted name**, including
 the opening interpreter and historical environments opened from older Projects.
 Without an explicit name, TeAL generates `env-` plus the first eight hexadecimal
@@ -831,9 +862,48 @@ the user-level cache and their content hashes, plus the actual installed
 distribution identity, are recorded in the Project's SQLite catalog. No
 physical virtual environment or executable path is stored in the Project.
 
-External files are **observed/unlocked**, even when supplied via `uv.lock`:
-they are not automatically certified as TeAL's independently validated,
-cross-platform portable specification. Cache reuse revalidates the source
+Export current or historical installed software as a reconstruction recipe:
+
+```python
+lock = project.environments.export("current-recipe")
+pins = project.environments.export(
+    "historical-recipe", environment="Experiment", format="requirements",
+)
+restored = project.environments.create_from_file(lock, name="Reconstructed")
+```
+
+The export destination is a new directory; the returned path is the dependency
+file. Omit `environment` to observe the actual current interpreter, not the
+session's selected default; a name or immutable observed ID selects a historical
+inventory even without its interpreter. Formats are `uv.lock` (default),
+`requirements`, and `pip-freeze`. Keep the companion `environment.json`
+beside the dependency file: it binds the exact file bytes to the Python patch,
+implementation and, for generated recipes, package pins and immutable sources.
+Import checks it before installation and checks the installed packages before
+publishing readiness. A standalone dependency file without a companion is
+still supported. An explicit Python request conflicting with the companion fails.
+
+Retained locks are preferred when their source evidence is available: original
+bytes from a re-verified external installation, original bytes matching a
+historical source digest, or a losslessly reserialized older structured lock.
+The companion labels the relationship. If no retained recipe is available,
+uv resolves known pins into a new lock; a generated lock is not the original
+environment or a guarantee of universal portability. Local/editable installs,
+ambiguous duplicate inventories, unsafe URLs and missing immutable source
+references fail rather than silently substituting an index package. For an
+observed Git/archive install whose source URL was not retained, pass
+`sources={"package-name": "https://public.example/package"}` with an explicit
+trusted public URL; the retained commit or archive SHA256 constrains the recipe.
+No credentials, private/local origins, or host paths are copied from observed
+metadata. Ordinary index metadata does not prove the original index or wheel
+bytes; private sources must be supplied through appropriate installer access
+and unsupported lock URLs fail explicitly. Some exact installed inventories
+cannot be expressed as a portable lock, including incompatible platform wheels;
+there is no automatic relaxed re-resolution. Legacy specification APIs remain
+recipe-by-value interfaces, not executor registration.
+
+External dependency files are installation recipes, including `uv.lock`.
+Only the resulting verified installed inventory is registered. Cache reuse revalidates the source
 hashes, package inventory and `uv pip check`. Environment installation can
 succeed without TeAL, but requesting a TeAL translation or GeCo launch in
 such an interpreter fails through normal execution compatibility checks,
@@ -843,7 +913,7 @@ without running the work in the opening interpreter.
 
 TeAL's `geco` extra installs the optional GeCo integration; GeCo's standard install now includes its embedding software (no `geometric-coder[all]` extra). The TeAL development `uv` source override follows GeCo's `main` branch, so it must not be mistaken for an immutable release dependency lock. Use GeCo 0.16.0 for authoring decision tree committees and new frozen exports. Legacy predictor replay remains supported; the development source override does not guarantee the same dependency resolution as a released installation.
 
-A portable TeAL software lock currently covers CPU base/parallel environments only, not a GeCo/PyTorch/MPS/CUDA installation. Hardware drivers and external model weights must be provisioned and verified on the receiving machine. Managed environments and standalone dependency files may be re-created but are recorded as observed/unlocked unless separately resolved and verified under the portable specification contract.
+A portable TeAL software lock currently covers CPU base/parallel environments only, not a GeCo/PyTorch/MPS/CUDA installation. Hardware drivers and external model weights must be provisioned and verified on the receiving machine. Managed environments and installations from dependency files are recorded as observed software inventories, regardless of their recipe.
 
 ## Development and testing
 

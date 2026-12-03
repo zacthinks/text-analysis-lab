@@ -30,6 +30,7 @@ from text_analysis_lab.core.errors import (
     OperatorError,
     PipelineError,
 )
+from text_analysis_lab.core.idempotence import prepare_alias_plan, reused_outputs
 from text_analysis_lab.core.lineage import basis_artifact_ids
 from text_analysis_lab.core.types import ArtifactType
 from text_analysis_lab.core.utils import utc_now_iso
@@ -333,7 +334,7 @@ class LinkedGeCoWorkspace:
         self._manager = manager
         self._project = manager.project
         self._manifest = dict(manifest)
-        self._coder = coder
+        self._native_coder = coder
         self._provider = provider
         self._closed = False
 
@@ -348,6 +349,14 @@ class LinkedGeCoWorkspace:
     @property
     def documents(self) -> BaseArtifact:
         return self._project.get_artifact(str(self._manifest["documents_artifact_id"]))
+
+    @property
+    def _coder(self) -> Any:
+        if self._native_coder is None:
+            if self._closed:
+                raise GeCoIntegrationError("Linked GeCo workspace is closed.")
+            self._native_coder = self._manager._open_native_coder(self._manifest, self._provider)
+        return self._native_coder
 
     @property
     def coder(self) -> Any:
@@ -461,6 +470,7 @@ class LinkedGeCoWorkspace:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Freeze a complete multi-code focus task into one binary TeAL artifact.
 
@@ -473,6 +483,13 @@ class LinkedGeCoWorkspace:
             raise GeCoIntegrationError(
                 "export_focus_labels() is available only for a focus-coder workspace."
             )
+        plan = prepare_alias_plan(self._project, (output_label,), alias, overwrite=overwrite)
+        if plan is not None and plan.reuse:
+            return reused_outputs(self._project, plan)[output_label]
+        self._project.environments.refresh_local()
+        self._project.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         code_rows = [dict(row) for row in self._manifest.get("codes", [])]
         if not code_rows:
             raise GeCoIntegrationError("Focus-coder manifest contains no codes.")
@@ -548,6 +565,7 @@ class LinkedGeCoWorkspace:
             memo=provenance,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def resource_diagnostics(self) -> pd.DataFrame:
@@ -613,8 +631,16 @@ class LinkedGeCoWorkspace:
         memo: str | None = None,
         alias: str | None = None,
         overwrite: bool = False,
+        require_valid_environment: bool = True,
     ) -> BaseArtifact:
         """Freeze current atomic human Present/Absent judgments into TeAL."""
+        plan = prepare_alias_plan(self._project, (output_label,), alias, overwrite=overwrite)
+        if plan is not None and plan.reuse:
+            return reused_outputs(self._project, plan)[output_label]
+        self._project.environments.refresh_local()
+        self._project.environments.check_local_validity(
+            require_valid_environment=require_valid_environment,
+        )
         frame = self._coder.export_codes(code)
         if not isinstance(frame, pd.DataFrame):
             frame = pd.DataFrame(frame)
@@ -652,6 +678,7 @@ class LinkedGeCoWorkspace:
             memo=provenance,
             alias=alias,
             overwrite=overwrite,
+            require_valid_environment=require_valid_environment,
         )
 
     def predictors(self) -> list[GeCoPredictorRef]:
@@ -1157,7 +1184,7 @@ class LinkedGeCoWorkspace:
     def close(self) -> None:
         if self._closed:
             return
-        close = getattr(self._coder, "close", None)
+        close = getattr(self._native_coder, "close", None)
         if callable(close):
             close()
         self._closed = True
@@ -1808,11 +1835,20 @@ class GeCoManager:
         self._servers.append(server)
         return server
 
-    def open(self, name: str) -> LinkedGeCoWorkspace:
-        """Reopen a linked GeCo project with a newly constructed TeAL provider."""
+    def open(self, name: str, *, defer_native: bool = False) -> LinkedGeCoWorkspace:
+        """Reopen a workspace; defer native access when launching a selected child.
+
+        Ordinary open retains native GeCo schema migration behavior. Pass
+        defer_native=True to obtain a linked handle without opening or migrating
+        its GeCo database in the parent. Direct coder access remains native.
+        """
+        if type(defer_native) is not bool:
+            raise TypeError("defer_native must be a bool.")
         workspace_name = _validate_workspace_name(name)
         cached = self._handles.get(workspace_name)
         if cached is not None and not cached._closed:
+            if not defer_native:
+                _ = cached.coder
             return cached
         manifest = self._read_manifest(workspace_name)
         self.project.get_artifact(str(manifest["documents_artifact_id"]))
@@ -1821,16 +1857,20 @@ class GeCoManager:
             self.project.get_artifact(str(manifest["display_text_artifact_id"]))
         mode = str(manifest.get("mode", "explore"))
         provider = TeALGeCoProvider(self.project) if mode == "explore" else None
-        GeometricCoder = _load_geometric_coder()
-        if provider is None:
-            coder = GeometricCoder.open(self._workspace_path_from_manifest(manifest))
-        else:
-            coder = GeometricCoder.open(
-                self._workspace_path_from_manifest(manifest), external_provider=provider
-            )
+        coder = None if defer_native else self._open_native_coder(manifest, provider)
         handle = LinkedGeCoWorkspace(self, manifest, coder, provider)
         self._handles[workspace_name] = handle
         return handle
+
+    def _open_native_coder(
+        self, manifest: Mapping[str, Any], provider: TeALGeCoProvider | None,
+    ) -> Any:
+        GeometricCoder = _load_geometric_coder()
+        if provider is None:
+            return GeometricCoder.open(self._workspace_path_from_manifest(manifest))
+        return GeometricCoder.open(
+            self._workspace_path_from_manifest(manifest), external_provider=provider
+        )
 
     def list(self) -> list[dict[str, Any]]:
         """List persisted linked-workspace manifests without importing GeCo."""
