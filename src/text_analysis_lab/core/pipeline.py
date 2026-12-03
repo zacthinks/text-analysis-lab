@@ -620,14 +620,17 @@ class Pipeline:
         require_valid_environment: bool = True,
     ) -> Mapping[str, BaseArtifact]:
         """Execute selected outputs through ordinary Project.translate(...) calls."""
-        # Guard before preparing any stage; the selected default cannot run
-        # under a different interpreter until environment routing exists.
-        project.environments.require_local_execution(
-            require_valid_environment=require_valid_environment,
-        )
+        if type(require_valid_environment) is not bool:
+            raise TypeError("require_valid_environment must be a bool.")
         external = self._normalize_artifact_sources(project, sources)
         selected = self._select_outputs(outputs)
         required = self._required_stages(selected.values())
+        # An input-only pipeline forwards existing artifacts without executing.
+        # Otherwise guard before preparing any stage.
+        if required:
+            project.environments.require_local_execution(
+                require_valid_environment=require_valid_environment,
+            )
         self.validate(mode="artifact", project=project, outputs=tuple(selected))
         stage_values: dict[tuple[str, str], BaseArtifact] = {}
 
