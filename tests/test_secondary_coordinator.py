@@ -508,7 +508,7 @@ def test_secondary_probe_evidence_and_code_compatibility(two_interpreters):
         incompatible_contract = copy.deepcopy(payload)
         incompatible_contract["execution_contract"]["checkpoint"] += 1
         with pytest.raises(SecondaryCoordinatorError, match="capability/persistence"):
-            _check_probe(project, b, incompatible_contract)
+            _check_probe(project, b, incompatible_contract, operation="resume")
         assert project.catalog.operation_for_coordinator_request("missing") is None
 
 
