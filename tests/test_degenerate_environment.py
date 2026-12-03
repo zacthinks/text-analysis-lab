@@ -15,7 +15,7 @@ from text_analysis_lab.core.environments import (
     EnvironmentNotFoundError,
     InvalidEnvironmentError,
 )
-from text_analysis_lab.core.errors import OperatorError
+from text_analysis_lab.core.errors import AliasBundleError, OperatorError
 from text_analysis_lab.translators import FeatureMatrix, TextLength
 
 
@@ -275,28 +275,39 @@ def test_every_structural_entrypoint_rejects_before_writes(tmp_path, installed):
             assert project.list_artifacts() == artifacts
 
 
-def test_linked_geco_label_exports_respect_independent_permission(tmp_path, installed):
+def test_linked_geco_label_exports_respect_independent_permission(tmp_path, installed, monkeypatch):
     from text_analysis_lab.integrations.geco import LinkedGeCoWorkspace
 
     with Project.create(tmp_path / "geco", "geco", require_valid_environment=False) as project:
         assert project.environments.opening_id is not None
         source = project.read_csv(_csv(tmp_path), text_fields="text", metadata_fields=None)
-        coder = SimpleNamespace(
-            export_codes=lambda code: pd.DataFrame({"row_id": [0, 1], "label": [1, 0]}),
-        )
-        manager = SimpleNamespace(project=project)
+        current = {"frame": pd.DataFrame({"row_id": [0, 1], "label": [1, 0]})}
+        calls = {"export": 0, "query": 0}
+
+        def export(code):
+            calls["export"] += 1
+            return current["frame"].copy()
+
+        original_query = type(source).query
+
+        def query(self, *args, **kwargs):
+            calls["query"] += 1
+            return original_query(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(source), "query", query)
         workspace = LinkedGeCoWorkspace(
-            manager,
+            SimpleNamespace(project=project),
             {"name": "audit", "documents_artifact_id": source.artifact_id,
              "mode": "focus_coder", "codes": [{"name": "quality", "code_id": 1}]},
-            coder, None,
+            SimpleNamespace(export_codes=export), None,
         )
         (installed / "tornado-6.6.1.dist-info").mkdir()
         before = project.list_operations()
         with pytest.raises(InvalidEnvironmentError):
-            workspace.export_codes(1)
+            workspace.export_codes(1, alias="labels")
         with pytest.raises(InvalidEnvironmentError):
-            workspace.export_focus_labels()
+            workspace.export_focus_labels(alias="focus")
+        assert calls == {"export": 0, "query": 0}
         assert project.list_operations() == before
 
         labels = workspace.export_codes(
@@ -307,8 +318,44 @@ def test_linked_geco_label_exports_respect_independent_permission(tmp_path, inst
             alias="focus", require_valid_environment=False,
         )
         _assert_unknown(project, focus)
+        assert calls["export"] == 2
+        assert calls["query"] > 0
+        before = project.list_operations()
+        baseline = calls.copy()
+        # Current judgments are now empty. Reuse must not query or export them.
+        current["frame"] = current["frame"].iloc[:0]
         assert workspace.export_codes(1, alias="labels").artifact_id == labels.artifact_id
         assert workspace.export_focus_labels(alias="focus").artifact_id == focus.artifact_id
+        with pytest.raises(InvalidEnvironmentError):
+            workspace.export_codes(1, alias="labels", overwrite=True)
+        with pytest.raises(InvalidEnvironmentError):
+            workspace.export_focus_labels(alias="focus", overwrite=True)
+        assert calls == baseline
+        assert project.list_operations() == before
+
+        # Permitted overwrite still enforces the existing completeness rules.
+        from text_analysis_lab.integrations.geco import GeCoIntegrationError
+
+        with pytest.raises(GeCoIntegrationError, match="no current atomic"):
+            workspace.export_codes(
+                1, alias="labels", overwrite=True, require_valid_environment=False,
+            )
+        with pytest.raises(GeCoIntegrationError, match="unlabeled or Unsure"):
+            workspace.export_focus_labels(
+                alias="focus", overwrite=True, require_valid_environment=False,
+            )
+        assert project.list_operations() == before
+        current["frame"] = pd.DataFrame({"row_id": [0, 1], "label": [0, 1]})
+        new_labels = workspace.export_codes(
+            1, alias="labels", overwrite=True, require_valid_environment=False,
+        )
+        new_focus = workspace.export_focus_labels(
+            alias="focus", overwrite=True, require_valid_environment=False,
+        )
+        assert new_labels.artifact_id != labels.artifact_id
+        assert new_focus.artifact_id != focus.artifact_id
+        _assert_unknown(project, new_labels)
+        _assert_unknown(project, new_focus)
 
 
 def test_explicit_selected_local_drift_never_falls_back_to_unknown(tmp_path, installed, monkeypatch):
@@ -333,3 +380,92 @@ def test_explicit_selected_local_drift_never_falls_back_to_unknown(tmp_path, ins
             )
         assert project.list_operations() == before
         assert project.environments.opening_id is None
+
+
+@pytest.mark.parametrize("origin, reason", [
+    ({}, "exactly one"),
+    ({"archive_info": {}, "vcs_info": {"vcs": "git", "commit_id": "a" * 40}}, "exactly one"),
+    ({"vcs_info": {"vcs": "unsupported", "commit_id": "a" * 40}}, "unsupported VCS"),
+    ({"vcs_info": {"vcs": "git"}}, "commit ID"),
+    ({"archive_info": {"hash": "not-a-hash"}}, "malformed archive hash"),
+    ({"vcs_info": {"vcs": "git", "commit_id": "a" * 40, "requested_revision": 1}}, "requested revision"),
+])
+def test_invalid_direct_origin_refuses_registration_and_repair_preserves_identity(
+    tmp_path, installed, origin, reason,
+):
+    directory = _metadata(installed, "origin-probe", "1.0")
+    direct = directory / "direct_url.json"
+    url = "https://user:private-token@example.invalid/demo.whl"
+    healthy = json.dumps({"url": url, "archive_info": {}})
+    direct.write_text(healthy, encoding="utf-8")
+    path = tmp_path / "project"
+    with Project.create(path, "healthy") as project:
+        identity = project.environments.opening_id
+        original = project.environments.get(identity)["observation"]
+        assert {"name": "origin-probe", "version": "1.0", "direct_install": True} in original["distributions"]
+    direct.write_text(json.dumps({"url": url, **origin}), encoding="utf-8")
+    with pytest.raises(InvalidEnvironmentError, match=reason) as caught:
+        Project.open(path)
+    assert "origin-probe-1.0.dist-info" in str(caught.value)
+    assert "private-token" not in str(caught.value)
+    assert str(installed) not in str(caught.value)
+    with pytest.raises(InvalidEnvironmentError, match=reason):
+        Project.create(tmp_path / "new", "new")
+    assert not (tmp_path / "new").exists()
+    with Project.create(tmp_path / "opted-out", "opted-out", require_valid_environment=False) as project:
+        assert project.environments.opening_id is None
+        assert project.environments.list() == []
+    with Project.open(path, require_valid_environment=False) as project:
+        assert project.environments.opening_id is None
+        assert len(project.environments.list()) == 1
+        direct.write_text(healthy, encoding="utf-8")
+        project.environments.refresh_local()
+        assert project.environments.opening_id == identity
+        assert project.environments.get(identity)["observation"] == original
+        assert len(project.environments.list()) == 1
+
+
+def test_fresh_strict_alias_rejects_before_translator_hooks(tmp_path, installed, monkeypatch):
+    from text_analysis_lab.core.split import RandomSplitTranslator
+
+    with Project.create(tmp_path / "translation", "translation") as project:
+        source = project.read_csv(_csv(tmp_path), text_fields="text", metadata_fields=None)
+        existing = project.translate(TextLength({"text": "words"}), source, alias="length")["output"]
+        aliases = {"train": "train_docs", "test": "test_docs"}
+        bundle = project.split(source, proportions=(0.5, 0.5), alias=aliases, random_state=7)
+        (installed / "tornado-6.6.1.dist-info").mkdir()
+        translator = TextLength({"text": "words"})
+        assert translator.operator_id is None
+        before = project.list_operations()
+        baseline = project.storage.manifest_path.read_bytes()
+        calls = []
+
+        def forbidden(*args, **kwargs):
+            calls.append("hook")
+            raise AssertionError("strict fresh translation invoked a translator hook")
+
+        with monkeypatch.context() as patch:
+            for name in ("prepare_for_translation", "validate_operation_params",
+                         "input_request", "translation_passes", "output_specs"):
+                patch.setattr(TextLength, name, forbidden)
+            with pytest.raises(InvalidEnvironmentError):
+                project.translate(translator, source, alias="fresh")
+            patch.setattr(RandomSplitTranslator, "input_request", forbidden)
+            with pytest.raises(AliasBundleError, match="partially present"):
+                project.split(source, alias={"train": "train_docs", "test": "missing"})
+        assert calls == []
+        assert translator.operator_id is None
+        assert translator._input_labels == {}
+        assert project.list_operations() == before
+        assert project.storage.manifest_path.read_bytes() == baseline
+        assert project.translate(translator, source, alias="length")["output"].artifact_id == existing.artifact_id
+        reused = project.split(source, alias=aliases)
+        assert {k: a.artifact_id for k, a in reused.items()} == {k: a.artifact_id for k, a in bundle.items()}
+        with pytest.raises(AliasBundleError, match="complete output bundle"):
+            project.split(source, alias={"train": "train_docs"})
+        assert project.list_operations() == before
+        fresh = project.translate(
+            TextLength({"text": "words"}), source, alias="fresh",
+            require_valid_environment=False,
+        )["output"]
+        _assert_unknown(project, fresh)
