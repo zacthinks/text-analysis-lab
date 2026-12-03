@@ -1408,6 +1408,8 @@ def test_create_rejects_half_state_and_preserves_explicit_overwrite(tmp_path, mo
 def test_real_geco_repeat_create_preserves_persisted_judgments_and_fit(
     tmp_path: Path, monkeypatch,
 ):
+    from functools import wraps
+
     geometric_coder = pytest.importorskip("geometric_coder")
     from sklearn.tree import DecisionTreeClassifier
     from text_analysis_lab.translators.argmax import ArgMax
@@ -1508,7 +1510,11 @@ def test_real_geco_repeat_create_preserves_persisted_judgments_and_fit(
             "create_external", "register_external_geometry", "register_external_view",
             "register_topic_model", "train_classifier", "train_classifier_committee",
         ):
-            monkeypatch.setattr(geometric_coder.GeometricCoder, method, forbidden)
+            # Keep the real API signature visible to TeAL's capability check
+            # during reopen, while still failing if the method is invoked.
+            original = getattr(geometric_coder.GeometricCoder, method)
+            guard = wraps(original)(lambda *args, **kwargs: forbidden(*args, **kwargs))
+            monkeypatch.setattr(geometric_coder.GeometricCoder, method, guard)
         monkeypatch.setattr(DecisionTreeClassifier, "fit", forbidden)
         monkeypatch.setattr(bridge.GeCoManager, "_source_document_frame", forbidden)
         assert project.geco.create("coding", **options) is linked
