@@ -26,6 +26,7 @@ from text_analysis_lab.translators.feature_trimmer import FeatureTrimmer
 from text_analysis_lab.translators.feature_matrix import FeatureMatrix
 from text_analysis_lab.translators.fitted_predictor import FittedPredictor
 from text_analysis_lab.translators.function_mapper import FunctionMapper
+from text_analysis_lab.translators.geco_frozen_geometry import GeCoFrozenGeometry
 from text_analysis_lab.translators.geco_predictor import GeCoPredictor
 from text_analysis_lab.translators.gaussian_mixture import GaussianMixture
 from text_analysis_lab.translators.hdbscan import HDBSCAN
@@ -38,6 +39,7 @@ from text_analysis_lab.translators.kmedoids import KMedoids
 from text_analysis_lab.translators.matrix_normalizer import MatrixNormalizer
 from text_analysis_lab.translators.matrix_row_aggregator import MatrixRowAggregator
 from text_analysis_lab.translators.matrix_transpose import MatrixTranspose
+from text_analysis_lab.translators.numeric_binner import NumericBinner
 from text_analysis_lab.translators.pattern_extractor import PatternExtractor
 from text_analysis_lab.translators.pdf_text_extractor import PdfTextExtractor
 from text_analysis_lab.translators.regex_cleaner import RegexCleaner, RegexReplaceRule
@@ -96,6 +98,7 @@ __all__ = [
     "FeatureMatrix",
     "FittedPredictor",
     "FunctionMapper",
+    "GeCoFrozenGeometry",
     "GeCoPredictor",
     "LatentSemanticAnalysis",
     "LocalWord2Vec",
@@ -103,6 +106,7 @@ __all__ = [
     "MatrixRowAggregator",
     "MatrixTranspose",
     "OpenAIResponsesTranslator",
+    "NumericBinner",
     "PatternExtractor",
     "PdfTextExtractor",
     "RegexCleaner",

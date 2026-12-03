@@ -162,6 +162,38 @@ def _handle(proc: subprocess.Popen[str]) -> ChildGeCoServer:
     )
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda:0", "mps", None])
+@pytest.mark.parametrize("exit_code", [None, 0, 7])
+def test_child_handle_representation(device, exit_code, monkeypatch):
+    from unittest.mock import Mock, call
+
+    process = Mock(spec=subprocess.Popen)
+    process.poll.return_value = exit_code
+    temporary = Mock(spec=tempfile.TemporaryDirectory)
+    url = "http://127.0.0.1:12345"
+    handle = ChildGeCoServer(
+        process, temporary=temporary, log_path=Path("unused.log"),
+        url=url, port=12345, device=device,
+    )
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("Formatting must not probe HTTP readiness")
+
+    monkeypatch.setattr(
+        "text_analysis_lab.integrations.geco_process._http_ready", unexpected_probe,
+    )
+    status = "running" if exit_code is None else "closed"
+    expected = (
+        f"ChildGeCoServer(url={url!r}, "
+        f"execution_device={device!r}, status={status!r})"
+    )
+    for formatter in (str, repr):
+        process.reset_mock()
+        assert formatter(handle) == expected
+        assert process.mock_calls == [call.poll()]
+        assert not temporary.mock_calls
+
+
 def test_child_handle_stops_only_its_own_process():
     first = _child_process("import sys; sys.stdin.readline()")
     second = _child_process("import sys; sys.stdin.readline()")
@@ -173,6 +205,8 @@ def test_child_handle_stops_only_its_own_process():
         a.close()
         assert a.wait(timeout=1)
         assert a.closed and not b.closed
+        assert "status='closed'" in repr(a)
+        assert "status='running'" in str(b)
     finally:
         a.close()
         b.close()

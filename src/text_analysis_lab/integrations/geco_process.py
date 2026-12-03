@@ -142,6 +142,16 @@ class ChildGeCoServer:
     def closed(self) -> bool:
         return self._process.poll() is not None
 
+    def __repr__(self) -> str:
+        status = "closed" if self.closed else "running"
+        return (
+            f"{type(self).__name__}(url={self.url!r}, "
+            f"execution_device={self.execution_device!r}, status={status!r})"
+        )
+
+    def __str__(self) -> str:
+        return repr(self)
+
     def wait(self, timeout: float | None = None) -> bool:
         try:
             code = self._process.wait(timeout=timeout)

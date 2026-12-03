@@ -278,6 +278,23 @@ result = outputs["output"]
 
 `project.translate(...)` always returns a mapping from output label to Artifact, including for single-output translators.
 
+For fixed numeric strata, use explicit edges and labels. The output retains the prediction table's keys and owns only the new stratum data field:
+
+```python
+strata = project.translate(
+    tr.NumericBinner(
+        field="probability", bins=[0, .2, .4, .6, .8, 1],
+        labels=[1, 2, 3, 4, 5], output_field="stratum", include_lowest=True,
+    ),
+    predictions, alias="five_strata",
+)["output"]
+audit = project.probability_sample(
+    documents, n=50, strata=strata, allocation="equal", random_state=42,
+)
+```
+
+The documents and predictions must have the same population keys, and each stratum must have enough cases for the requested allocation. Bins are right-closed by default; `right=False` selects left-closed intervals. Missing, infinite and out-of-range values produce null labels, which probability sampling rejects rather than silently omitting units. Labels must be unique and homogeneous scalar strings, integers, floats or booleans. Numeric inputs and edges use float64; integers not exactly representable as float64 are rejected.
+
 Translators span preprocessing, linguistic processing, representations, statistical models, and custom operations. Browse the built-in classes by task (some appear in more than one family):
 
 <details>
@@ -289,6 +306,7 @@ Translators span preprocessing, linguistic processing, representations, statisti
 - `PatternExtractor`
 - `DelimiterDecomposer`
 - `TextLength`
+- `NumericBinner`
 - `FunctionMapper`
 
 </details>
@@ -380,6 +398,14 @@ Translators span preprocessing, linguistic processing, representations, statisti
 <summary>Classification & Prediction</summary>
 
 - `FittedPredictor`
+- `GeCoPredictor`
+
+</details>
+
+<details>
+<summary>GeCo Integration</summary>
+
+- `GeCoFrozenGeometry`
 - `GeCoPredictor`
 
 </details>
@@ -681,6 +707,17 @@ output = project.translate(predictor, [lexical_artifact, dense_artifact], batch_
 This example assumes a fitted two-source committee and corresponding artifacts. For a standalone classifier, select its classifier reference or use `geco.export_classifier("classifier_name")`. Export never trains; explicitly choose `allow_stale=True` for a valid retained stale procedure.
 
 The frozen `GeCoPredictor` executes a binary probability classifier or an ordered committee of fitted probability classifiers. A committee can combine member probabilities using a supported fixed arithmetic rule or a fitted estimator exposing `predict_proba` and `classes_`. Neutral v1 exports may declare `aggregation_kind` (`single`, `arithmetic`, or `estimator`); for estimator aggregation, the algorithm identifier is provenance, not a TeAL execution choice. Member source routing, positive classes and the frozen threshold are preserved. TeAL does not train the members or the aggregator. With GeCo 0.16.0 this supports individual random forests, arithmetic committees, and logistic or decision tree stacking through the same translator. Valid zero-row translator inputs preserve output schema without invoking estimators; malformed inputs and assets still fail validation. Legacy v1 single, arithmetic and logistic-stacking exports remain readable; older TeAL builds may reject new aggregation identifiers. Fitted assets require a compatible Python/estimator environment, not arbitrary cross-version pickle compatibility.
+
+For a linked GeCo workspace with the version-1 frozen geometry export API, replay a retained geometry on new keyed text without fitting:
+
+```python
+frozen = workspace.export_geometry("count")
+features = project.translate(frozen, new_documents, alias="confirmatory_count")["output"]
+# Supply the resulting matrices to a frozen predictor in its source_specs order.
+```
+
+The linked text field is used for new inputs. Local fitted geometry state is retained as a trusted joblib asset; external TeAL geometries require the owning project and a supported frozen text-to-matrix Pipeline. Historical sentence encoders without a verified immutable fitted model revision cannot be exported; no replacement model is selected. Local replay defaults to CPU, and compatible pinned sentence encoders accept an explicit execution device. Cross-interpreter delegation of this translator is not supported by the existing secondary execution pilot.
+
 
 For finite human-labeling tasks, TeAL can create a focused coding workspace with `project.geco.create_focus(...)`.
 
