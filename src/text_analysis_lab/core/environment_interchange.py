@@ -364,7 +364,8 @@ def parse_companion(raw: bytes, dependency_bytes: bytes, *, is_lock: bool) -> di
     except (ValueError, UnicodeError) as exc:
         raise EnvironmentExportError("Invalid environment.json companion metadata.") from exc
     if (not isinstance(companion, dict) or companion.get("schema") != 1
-            or companion.get("relationship") not in {"generated_from_observation", "retained_original_lock"}
+            or companion.get("relationship") not in {"generated_from_observation", "retained_original_lock",
+                                                  "retained_historical_lock", "retained_normalized_lock"}
             or companion.get("format") not in ({"uv.lock"} if is_lock else {"requirements", "pip-freeze"})
             or companion.get("sha256") != hashlib.sha256(dependency_bytes).hexdigest()):
         raise EnvironmentExportError("Companion metadata does not match the dependency file (format or checksum).")
@@ -372,7 +373,7 @@ def parse_companion(raw: bytes, dependency_bytes: bytes, *, is_lock: bool) -> di
     packages = companion.get("packages")
     if not isinstance(packages, list):
         raise EnvironmentExportError("Companion metadata has no package records.")
-    if companion["relationship"] == "retained_original_lock":
+    if companion["relationship"].startswith("retained_"):
         if not is_lock or packages:
             raise EnvironmentExportError("Retained lock companions cannot impose observation-wide pins.")
         validate_lock_sources(dependency_bytes)
@@ -449,7 +450,9 @@ def verify_requirements_pins(observed: Mapping[str, Any], raw: bytes) -> None:
         "implementation_name": python["implementation"],
         "platform_python_implementation": {"cpython": "CPython", "pypy": "PyPy"}.get(python["implementation"], python["implementation"]),
     }
-    for line in raw.decode("utf-8-sig").replace("\\\n", " ").splitlines():
+    if python["implementation"] == "cpython":
+        markers["implementation_version"] = python["version"]
+    for line in raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\\\n", " ").splitlines():
         line = re.split(r"\s+(?:#|--hash(?:=|\s))", line, maxsplit=1)[0].strip()
         if not line or line.startswith(("#", "-")):
             continue
@@ -469,10 +472,15 @@ def verify_requirements_pins(observed: Mapping[str, Any], raw: bytes) -> None:
         if req.url and req.url.startswith("git+") and re.search(r"@[a-fA-F0-9]{40}$", req.url):
             if row.get("vcs") != "git" or row.get("vcs_commit") != req.url.rsplit("@", 1)[1].lower():
                 raise EnvironmentExportError(f"Installed Git commit differs for {req.name}.")
+        if req.url and not req.url.startswith("git+"):
+            digest = re.search(r"#sha256=([a-fA-F0-9]{64})$", req.url)
+            if digest and row.get("archive_sha256") != digest.group(1).lower():
+                raise EnvironmentExportError(f"Installed archive SHA256 differs for {req.name}.")
 
 
 def export_retained_lock(
     observation: Mapping[str, Any], raw: bytes, destination: str | Path,
+    *, relationship: str = "retained_original_lock",
 ) -> Path:
     """Export a retained lock already verified against its local realization.
 
@@ -480,6 +488,8 @@ def export_retained_lock(
     exact observed fingerprint). The old lock is kept byte-for-byte, not
     re-resolved. Its conditional package selection may differ on another OS.
     """
+    if relationship not in {"retained_original_lock", "retained_historical_lock", "retained_normalized_lock"}:
+        raise EnvironmentExportError("Invalid retained lock relationship.")
     validate_lock_sources(raw)
     python = _validated_python(observation.get("python"))
     _inventory(observation)
@@ -487,10 +497,17 @@ def export_retained_lock(
     if destination.exists() or destination.is_symlink():
         raise EnvironmentExportError("Export destination must be a new directory.")
     companion = {
-        "schema": 1, "format": "uv.lock", "relationship": "retained_original_lock",
+        "schema": 1, "format": "uv.lock", "relationship": relationship,
         "python": python, "packages": [],
         "sha256": hashlib.sha256(raw).hexdigest(),
-        "limitations": ["Original lock recipe, not an identity; conditional installs may differ."],
+        "limitations": [
+            "Retained lock recipe, not an identity; conditional installs may differ.",
+            ("Historical recipe association only; no current interpreter verification."
+             if relationship != "retained_original_lock" else
+             "Original bytes from a re-verified installation."),
+            ("Normalized lock reserialized from retained structured data."
+             if relationship == "retained_normalized_lock" else "Original lock bytes."),
+        ],
     }
     destination.mkdir()
     try:
