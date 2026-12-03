@@ -175,3 +175,19 @@ def test_real_generated_and_retained_lock_roundtrip(tmp_path, monkeypatch):
         names = {row["name"] for row in conditional_observed["distributions"]}
         assert ("colorama" in names) == (sys.platform == "win32")
         assert (conditional["environment_id"] != original["environment_id"]) == (sys.platform == "win32")
+
+
+def test_requirements_export_has_canonical_bytes_and_checks_crlf(tmp_path):
+    observed = observation({"name": "example", "version": "1"})
+    file = interchange.export_observation(
+        observed, tmp_path / "recipe", format="requirements",
+    )
+    raw = file.read_bytes()
+    assert raw == b"example==1\n"
+    companion = json.loads((file.parent / "environment.json").read_bytes())
+    crlf = raw.replace(b"\n", b"\r\n")
+    with pytest.raises(interchange.EnvironmentExportError, match="checksum"):
+        interchange.parse_companion(json.dumps(companion).encode(), crlf, is_lock=False)
+    companion["sha256"] = hashlib.sha256(crlf).hexdigest()
+    parsed = interchange.parse_companion(json.dumps(companion).encode(), crlf, is_lock=False)
+    interchange.verify_installed_companion(observed, parsed)
