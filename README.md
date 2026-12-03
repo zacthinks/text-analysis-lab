@@ -352,6 +352,14 @@ Translators span preprocessing, linguistic processing, representations, statisti
 </details>
 
 <details>
+<summary>GeCo Integration</summary>
+
+- `GeCoFrozenGeometry`
+- `GeCoPredictor`
+
+</details>
+
+<details>
 <summary>LLMs</summary>
 
 - `OpenAIResponsesTranslator`
