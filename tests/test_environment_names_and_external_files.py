@@ -338,6 +338,8 @@ def fake_external(tmp_path, monkeypatch):
             executable.parent.mkdir(parents=True, exist_ok=True)
             executable.write_bytes(b"fake-python")
             executable.chmod(0o755)
+        if args[:2] == ["uv", "export"]:
+            return "example==9\n"
         return ""
 
     monkeypatch.setattr(managed_environments, "_run_command", command)
@@ -707,3 +709,63 @@ def test_external_probe_uses_strict_metadata_without_teal(tmp_path):
     assert "secret" not in str(error.value)
     bad.unlink()
     assert external_environments._probe(executable, None) == baseline
+
+
+def test_export_current_and_historical_selectors(project, tmp_path, fake_external, monkeypatch):
+    source = tmp_path / "requirements.txt"
+    source.write_text("example==9\n", encoding="utf-8")
+    historical = project.environments.create_from_file(source, name="Historical")
+    project.environments.set_default("Historical")
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: pytest.fail("export must not execute historical interpreter"))
+    current = project.environments.export(tmp_path / "current", format="requirements")
+    assert current.read_bytes() == b"example==1\ntext-analysis-lab==0.12.2\n"
+    historical_file = project.environments.export(
+        tmp_path / "historical", environment="historical", format="pip-freeze",
+    )
+    assert historical_file.read_bytes() == b"example==9\n"
+    assert project.environments.default["environment_id"] == historical["environment_id"]
+    assert len(project.environments.list()) == 2
+
+
+def test_historical_retained_lock_without_interpreter(project, tmp_path, fake_external, monkeypatch):
+    source = tmp_path / "uv.lock"
+    source.write_text(
+        'version = 1\nrequires-python = ">=3.11"\n'
+        '[[package]]\nname = "root"\nversion = "0.1.0"\nsource = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+    created = project.environments.create_from_file(source, name="Old", python="3.11.15")
+    exe = project.environments.bound_interpreter(created["environment_id"])
+    exe.unlink()
+    monkeypatch.setattr(external_environments, "_probe", lambda *_: pytest.fail("historical export must not probe"))
+    exported = project.environments.export(tmp_path / "retained", environment="old")
+    assert exported.read_bytes() == source.read_bytes()
+    metadata = json.loads((exported.parent / "environment.json").read_bytes())
+    assert metadata["relationship"] == "retained_historical_lock"
+    # A changed retained source must not be published as the original lock.
+    cached = next(fake_external[0].glob("*/source/uv.lock"))
+    cached.write_bytes(cached.read_bytes() + b"\n")
+    with pytest.raises(managed_environments.ManagedEnvironmentError, match="historical recipe"):
+        project.environments.export(tmp_path / "bad", environment="old")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_retained_export_tries_other_exact_candidates(project, tmp_path, fake_external):
+    root, _ = fake_external
+    first = tmp_path / "uv.lock"
+    content = (
+        'version = 1\nrequires-python = ">=3.11"\n'
+        '[[package]]\nname = "root"\nversion = "0.1.0"\nsource = { virtual = "." }\n'
+        '[[package]]\nname = "example"\nversion = "9"\nsource = { registry = "https://pypi.org/simple" }\n'
+    )
+    first.write_text(content, encoding="utf-8")
+    result = project.environments.create_from_file(first, python="3.11.15")
+    second = tmp_path / "alternate.lock"
+    second.write_text(content + "# alternate\n", encoding="utf-8")
+    assert project.environments.create_from_file(second, python="3.11.15")["environment_id"] == result["environment_id"]
+    candidates = sorted(root.glob("*/source/uv.lock"))
+    candidates[0].write_bytes(b"invalid")
+    observed = project.environments.get(result["environment_id"])["observation"]
+    exported = external_environments.export_cached_lock(observed, tmp_path / "alternate")
+    assert exported.read_bytes() == candidates[1].read_bytes()

@@ -201,7 +201,7 @@ def _verify_generated_lock(raw: bytes, recipe: Mapping[str, Any]) -> None:
                 raise EnvironmentExportError(f"Resolved Git commit for {name} differs from observed pin.")
         elif " @ " in requirement:
             url, digest = requirement.split(" @ ", 1)[1].split("#sha256=", 1)
-            if source.get("url") != url or not any(
+            if source.get("url") not in {url, url + "#sha256=" + digest} or not any(
                 item.get("hash") == "sha256:" + digest
                 for item in [row.get("sdist", {}), *row.get("wheels", [])]
             ):
@@ -251,8 +251,8 @@ def export_observation(
                     "package availability, indexes, and platform/backend compatibility. "
                     "No pins were relaxed."
                 ) from exc
-            _verify_generated_lock(file.read_bytes(), recipe)
             validate_lock_sources(file.read_bytes())
+            _verify_generated_lock(file.read_bytes(), recipe)
         else:
             file.write_bytes(requirements_text(recipe).encode("utf-8"))
         companion = {
@@ -297,7 +297,8 @@ def validate_lock_sources(raw: bytes) -> dict[str, Any]:
     if not isinstance(packages, list):
         raise EnvironmentExportError("uv.lock has no package table.")
     for row in packages:
-        if not isinstance(row, dict) or not isinstance(row.get("source"), dict):
+        if (not isinstance(row, dict) or not isinstance(row.get("source"), dict)
+                or not isinstance(row.get("name"), str) or not isinstance(row.get("version"), str)):
             raise EnvironmentExportError("uv.lock has an invalid package source.")
         source = row["source"]
         if source in ({"virtual": "."}, {"editable": "."}):
@@ -306,6 +307,14 @@ def validate_lock_sources(raw: bytes) -> dict[str, Any]:
             raise EnvironmentExportError(
                 "uv.lock references a local or unsupported source; provide a self-contained lock."
             )
+        if not isinstance(next(iter(source.values())), str):
+            raise EnvironmentExportError("uv.lock has an invalid source reference.")
+        for field in ("sdist", "wheels"):
+            if field not in row:
+                continue
+            entries = [row[field]] if field == "sdist" else row[field]
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise EnvironmentExportError("uv.lock has an invalid artifact record.")
         if "git" in source:
             git = source["git"]
             if not isinstance(git, str):
@@ -411,35 +420,38 @@ def verify_installed_companion(observed: Mapping[str, Any], companion: Mapping[s
     inventory = _inventory(observed)
     for pin in companion["packages"]:
         name = pin["name"]
-        row = inventory.get(name)
-        if row is None or row["version"] != pin["version"]:
+        rows = inventory.get(name, [])
+        if not rows or any(row["version"] != pin["version"] for row in rows):
             raise EnvironmentExportError(f"Installed package {name} does not match the exact exported version {pin['version']}.")
         requirement = pin["requirement"]
-        if " @ git+" in requirement:
-            if row.get("vcs") != "git" or row.get("vcs_commit") != requirement.rsplit("@", 1)[1]:
-                raise EnvironmentExportError(f"Installed Git commit differs for {name}.")
-        elif " @ " in requirement:
-            if row.get("archive_sha256") != requirement.rsplit("#sha256=", 1)[1]:
-                raise EnvironmentExportError(f"Installed archive SHA256 differs for {name}.")
-        elif row.get("direct_install") or row.get("local_install") or row.get("editable"):
-            raise EnvironmentExportError(f"Installed source differs from index pin for {name}.")
+        for row in rows:
+            if " @ git+" in requirement:
+                if row.get("vcs") != "git" or row.get("vcs_commit") != requirement.rsplit("@", 1)[1]:
+                    raise EnvironmentExportError(f"Installed Git commit differs for {name}.")
+            elif " @ " in requirement:
+                if row.get("archive_sha256") != requirement.rsplit("#sha256=", 1)[1]:
+                    raise EnvironmentExportError(f"Installed archive SHA256 differs for {name}.")
+            elif row.get("direct_install") or row.get("local_install") or row.get("editable"):
+                raise EnvironmentExportError(f"Installed source differs from index pin for {name}.")
 
 
-def _inventory(observed: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    result = {}
+def _inventory(observed: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    # Shared observed identity retains same-version metadata multiplicity.
+    # Verify all relevant records, but never collapse them for registration.
+    result: dict[str, list[dict[str, Any]]] = {}
     for row in observed["distributions"]:
         name = _name(row["name"])
-        if name in result:
-            raise EnvironmentExportError(f"Duplicate installed distribution: {name}.")
-        result[name] = row
+        result.setdefault(name, []).append(row)
     return result
 
 
-def verify_requirements_pins(observed: Mapping[str, Any], raw: bytes) -> None:
-    """Check simple active exact pins in addition to uv's dependency validation.
+def verify_requirements_pins(
+    observed: Mapping[str, Any], raw: bytes, *, strict_lock: bool = False,
+) -> None:
+    """Check active pins; a frozen uv export must match the active name set.
 
-    uv remains authoritative for general requirement syntax, hashes, indexes
-    and resolution. In particular, PEP 440 == can otherwise accept local
+    uv remains authoritative for general requirements syntax, hashes, indexes
+    and resolution. In particular PEP 440 == can otherwise accept local
     builds with different versions from the requested exact pin.
     """
     inventory = _inventory(observed)
@@ -452,30 +464,41 @@ def verify_requirements_pins(observed: Mapping[str, Any], raw: bytes) -> None:
     }
     if python["implementation"] == "cpython":
         markers["implementation_version"] = python["version"]
+    expected: set[str] = set()
     for line in raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\\\n", " ").splitlines():
         line = re.split(r"\s+(?:#|--hash(?:=|\s))", line, maxsplit=1)[0].strip()
         if not line or line.startswith(("#", "-")):
             continue
         try:
             req = Requirement(line)
-        except InvalidRequirement:
+        except InvalidRequirement as exc:
+            if strict_lock:
+                raise EnvironmentExportError("uv exported an unsupported frozen requirement.") from exc
             continue  # uv parsed the actual input and completed installation.
-        if req.marker and not req.marker.evaluate(environment=markers):
-            continue
-        row = inventory.get(canonicalize_name(req.name))
-        if row is None:
+        if req.marker:
+            if python["implementation"] == "pypy" and "implementation_version" in str(req.marker):
+                raise EnvironmentExportError("Cannot verify a PyPy implementation-version marker from this observation.")
+            if not req.marker.evaluate(environment=markers):
+                continue
+        name = canonicalize_name(req.name)
+        expected.add(name)
+        rows = inventory.get(name, [])
+        if not rows:
             raise EnvironmentExportError(f"Installed inventory omitted required package {req.name}.")
-        for spec in req.specifier:
-            if spec.operator in {"==", "==="} and "*" not in spec.version:
-                if row["version"] != spec.version:
-                    raise EnvironmentExportError(f"Installed package {req.name} differs from exact pin {spec.version}.")
-        if req.url and req.url.startswith("git+") and re.search(r"@[a-fA-F0-9]{40}$", req.url):
-            if row.get("vcs") != "git" or row.get("vcs_commit") != req.url.rsplit("@", 1)[1].lower():
-                raise EnvironmentExportError(f"Installed Git commit differs for {req.name}.")
-        if req.url and not req.url.startswith("git+"):
-            digest = re.search(r"#sha256=([a-fA-F0-9]{64})$", req.url)
-            if digest and row.get("archive_sha256") != digest.group(1).lower():
-                raise EnvironmentExportError(f"Installed archive SHA256 differs for {req.name}.")
+        for row in rows:
+            for spec in req.specifier:
+                if spec.operator in {"==", "==="} and "*" not in spec.version:
+                    if row["version"] != spec.version:
+                        raise EnvironmentExportError(f"Installed package {req.name} differs from exact pin {spec.version}.")
+            if req.url and req.url.startswith("git+") and re.search(r"@[a-fA-F0-9]{40}$", req.url):
+                if row.get("vcs") != "git" or row.get("vcs_commit") != req.url.rsplit("@", 1)[1].lower():
+                    raise EnvironmentExportError(f"Installed Git commit differs for {req.name}.")
+            if req.url and not req.url.startswith("git+"):
+                digest = re.search(r"#sha256=([a-fA-F0-9]{64})$", req.url)
+                if digest and row.get("archive_sha256") != digest.group(1).lower():
+                    raise EnvironmentExportError(f"Installed archive SHA256 differs for {req.name}.")
+    if strict_lock and (extra := inventory.keys() - expected):
+        raise EnvironmentExportError("Installed inventory includes packages outside the active frozen graph: " + ", ".join(sorted(extra)))
 
 
 def export_retained_lock(
@@ -534,7 +557,8 @@ def verify_lock_inventory(observed: Mapping[str, Any], raw: bytes) -> None:
         if row["source"] in ({"virtual": "."}, {"editable": "."}):
             continue
         candidates.setdefault(_name(row["name"]), []).append(row)
-    for name, installed in _inventory(observed).items():
+    for installed in observed["distributions"]:
+        name = _name(installed["name"])
         def matches(row: dict[str, Any]) -> bool:
             if row["version"] != installed["version"]:
                 return False

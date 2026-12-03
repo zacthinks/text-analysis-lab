@@ -191,3 +191,90 @@ def test_requirements_export_has_canonical_bytes_and_checks_crlf(tmp_path):
     companion["sha256"] = hashlib.sha256(crlf).hexdigest()
     parsed = interchange.parse_companion(json.dumps(companion).encode(), crlf, is_lock=False)
     interchange.verify_installed_companion(observed, parsed)
+
+
+def test_frozen_graph_requires_all_and_only_active_packages():
+    raw = b'example==1\nconditional==2; python_version < "2"\n'
+    interchange.verify_requirements_pins(
+        observation({"name": "example", "version": "1"}), raw, strict_lock=True,
+    )
+    with pytest.raises(interchange.EnvironmentExportError, match="omitted"):
+        interchange.verify_requirements_pins(observation(), raw, strict_lock=True)
+    with pytest.raises(interchange.EnvironmentExportError, match="outside the active"):
+        interchange.verify_requirements_pins(
+            observation({"name": "example", "version": "1"},
+                        {"name": "conditional", "version": "2"}), raw, strict_lock=True,
+        )
+
+
+@pytest.mark.acceptance
+def test_real_git_source_recipe_roundtrip(tmp_path, monkeypatch):
+    import os
+    import platform
+    from text_analysis_lab import Project
+
+    if os.environ.get("TEAL_REAL_MANAGED_ACCEPTANCE") != "1":
+        pytest.skip("Real managed environments acceptance is opt-in.")
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(tmp_path / "cache"))
+    commit = "f58537628042c7f29780b9d33f31597e7fc9d664"  # packaging 25.0
+    origin = "https://github.com/pypa/packaging.git"
+    req = tmp_path / "requirements.txt"
+    req.write_bytes(f"packaging @ git+{origin}@{commit}\n".encode())
+    with Project.create(tmp_path / "research", "git") as project:
+        first = project.environments.create_from_file(req, python=platform.python_version())
+        row = project.environments.get(first["environment_id"])
+        package = next(d for d in row["observation"]["distributions"] if d["name"] == "packaging")
+        assert package["vcs_commit"] == commit
+        assert package["version"] == "25.0"
+        export = project.environments.export(
+            tmp_path / "git-export", environment=first["environment_id"],
+            sources={"packaging": origin},
+        )
+        second = project.environments.create_from_file(export)
+        assert second["environment_id"] == first["environment_id"]
+
+
+@pytest.mark.acceptance
+def test_real_interchange_transfer(tmp_path, monkeypatch):
+    import os
+    import platform
+    import subprocess
+    import sys
+    from pathlib import Path
+    from text_analysis_lab import Project
+
+    output = os.environ.get("TEAL_INTERCHANGE_TRANSFER_OUTPUT")
+    delivered = os.environ.get("TEAL_INTERCHANGE_TRANSFER_INPUT")
+    if not (output or delivered):
+        pytest.skip("Cross-platform interchange transfer is opt-in.")
+    monkeypatch.setenv("TEAL_MANAGED_ENVIRONMENTS_HOME", str(tmp_path / "cache"))
+    with Project.create(tmp_path / "research", "transfer") as project:
+        if output:
+            assert sys.platform == "linux"
+            external = tmp_path / "conditional"
+            external.mkdir()
+            (external / "pyproject.toml").write_text(
+                '[project]\nname = "transfer-example"\nversion = "0.1.0"\n'
+                'requires-python = ">=3.11"\n'
+                'dependencies = ["packaging==25.0", "colorama==0.4.6; sys_platform == \'win32\'"]\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["uv", "lock", "--directory", str(external)], check=True)
+            first = project.environments.create_from_file(external / "uv.lock", python=platform.python_version())
+            row = project.environments.get(first["environment_id"])
+            assert {d["name"] for d in row["observation"]["distributions"]} == {"packaging"}
+            export = project.environments.export(output, environment=first["environment_id"])
+            assert export.read_bytes() == (external / "uv.lock").read_bytes()
+            (Path(output) / "origin.json").write_text(
+                json.dumps({"environment_id": first["environment_id"], "python": first["python"]}),
+                encoding="utf-8",
+            )
+        else:
+            assert sys.platform == "win32"
+            directory = Path(delivered)
+            origin = json.loads((directory / "origin.json").read_bytes())
+            imported = project.environments.create_from_file(directory / "uv.lock")
+            row = project.environments.get(imported["environment_id"])
+            assert imported["python"] == origin["python"]
+            assert {d["name"] for d in row["observation"]["distributions"]} == {"packaging", "colorama"}
+            assert imported["environment_id"] != origin["environment_id"]

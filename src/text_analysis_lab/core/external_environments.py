@@ -405,7 +405,7 @@ def _verify_recipe(
             "--no-emit-project", "--no-hashes", "--format", "requirements-txt",
             "--directory", str(source_root),
         ], timeout=120)
-        interchange.verify_requirements_pins(observed, requirements.encode("utf-8"))
+        interchange.verify_requirements_pins(observed, requirements.encode("utf-8"), strict_lock=True)
 
 
 def export_cached_lock(
@@ -488,10 +488,27 @@ def export_recorded_lock(registry: Any, row: dict[str, Any], destination: str | 
         source_root = target / "source"
         lock_path = source_root / "uv.lock"
         if external_hashes and not source_root.is_symlink() and lock_path.is_file():
+            # Unrelated malformed caches are not evidence against this row.
+            claimed = False
+            try:
+                marker = json.loads((target / "external.json").read_text(encoding="utf-8"))
+                request = marker.get("request") if isinstance(marker, dict) else None
+                claimed = (isinstance(request, dict)
+                           and request.get("specification_sha256") in external_hashes
+                           and marker.get("observed_fingerprint") == row["fingerprint"])
+            except (OSError, ValueError, TypeError):
+                pass
             try:
                 raw = _bytes(lock_path)
-                if hashlib.sha256(raw).hexdigest() not in external_hashes:
-                    continue
+            except (OSError, managed.ManagedEnvironmentError) as exc:
+                if claimed:
+                    failures.append(exc)
+                continue
+            if hashlib.sha256(raw).hexdigest() not in external_hashes:
+                if claimed:
+                    failures.append(managed.ManagedEnvironmentError("Retained lock source hash changed."))
+                continue
+            try:
                 lock = interchange.validate_lock_sources(raw)
                 _standalone_lock_project(lock)
                 if not SpecifierSet(lock["requires-python"]).contains(observed["python"]["version"]):
