@@ -21,12 +21,12 @@ from typing import Any
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from text_analysis_lab.core import managed_environments as managed
+from text_analysis_lab.core import environment_interchange as interchange
 from text_analysis_lab.core.environments import (
     InvalidEnvironmentError,
+    normalize_observed,
     fingerprint_observation,
     _canonical_json,
-    normalize_observed,
-    register_observed,
 )
 
 _MAX_SPEC_BYTES = 8_000_000
@@ -83,8 +83,8 @@ def _standalone_lock_project(lock: dict[str, Any]) -> bytes:
 
 def _request(
     source: str | Path, *, python: str | None,
-) -> tuple[dict[str, Any], bytes, bytes | None]:
-    source_path = Path(source).expanduser().resolve()
+) -> tuple[dict[str, Any], bytes, bytes | None, bytes | None]:
+    source_path = Path(source).expanduser().absolute()
     raw = _bytes(source_path)
     if python is not None and (
         not isinstance(python, str) or _PYTHON.fullmatch(python) is None
@@ -97,6 +97,7 @@ def _request(
         except (ValueError, UnicodeError) as exc:
             raise managed.ManagedEnvironmentError("Invalid uv.lock TOML.") from exc
         metadata_bytes = _standalone_lock_project(lock)
+        interchange.validate_lock_sources(raw)
         python_range = lock["requires-python"]
         try:
             constraint = SpecifierSet(python_range)
@@ -128,11 +129,30 @@ def _request(
                 raise managed.ManagedEnvironmentError(
                     "Recursive requirements/constraints need a self-contained input file."
                 )
-            if (stripped.startswith(("./", "../", "-e ", "--editable "))
-                    or stripped.startswith("file:")):
+            if (stripped.startswith(("./", "../", "/", "-e ", "--editable "))
+                    or re.search(r"(?i)(?:^|\s|\+)file:", stripped)
+                    or re.match(r"^[A-Za-z]:[\\/]", stripped)):
                 raise managed.ManagedEnvironmentError(
                     "Relative or editable local installs cannot be reproduced from one file."
                 )
+    companion_path = source_path.parent / "environment.json"
+    companion_bytes = None
+    companion = None
+    if companion_path.exists() or companion_path.is_symlink():
+        companion_bytes = _bytes(companion_path)
+        companion = interchange.parse_companion(
+            companion_bytes, raw, is_lock=kind == "external_uv_lock",
+        )
+        expected_python = companion["python"]["version"]
+        if python is not None and python != expected_python:
+            raise managed.ManagedEnvironmentError(
+                f"Python {python} conflicts with companion Python {expected_python}."
+            )
+        python = expected_python
+        if python_range is not None and not constraint.contains(python):
+            raise managed.ManagedEnvironmentError(
+                f"Companion Python {python} conflicts with uv.lock requires-python."
+            )
     request = {
         "schema": 2,
         "kind": kind,
@@ -140,18 +160,21 @@ def _request(
         "requires_python": python_range,
         "specification_sha256": hashlib.sha256(raw).hexdigest(),
         # Generated project metadata is not an independently supplied source.
-        "metadata_sha256": None,
+        "metadata_sha256": (hashlib.sha256(companion_bytes).hexdigest()
+                            if companion_bytes is not None else None),
         "host_system": sys.platform,
         "host_architecture": platform.machine().lower(),
     }
-    return request, raw, metadata_bytes
+    if companion is not None:
+        request["python_implementation"] = companion["python"]["implementation"]
+    return request, raw, metadata_bytes, companion_bytes
 
 
 def plan_from_file(
     source: str | Path, *, python: str | None = None,
 ) -> dict[str, Any]:
     """Validate inputs without writing to the Project or installing packages."""
-    request, _, _ = _request(source, python=python)
+    request, _, _, _ = _request(source, python=python)
     return {
         **request,
         "actions": ["create user-cache uv venv", "install supplied dependencies",
@@ -181,7 +204,7 @@ def _verify(
     target: Path, request: dict[str, Any], uv: str,
 ) -> dict[str, Any]:
     marker_path = target / "external.json"
-    if target.is_symlink() or not target.is_dir() or not marker_path.is_file():
+    if target.is_symlink() or not target.is_dir() or marker_path.is_symlink() or not marker_path.is_file():
         raise managed.ManagedEnvironmentError("Unverified external environment cache.")
     try:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
@@ -193,6 +216,8 @@ def _verify(
             or not isinstance(marker["observed_fingerprint"], str)):
         raise managed.ManagedEnvironmentError("External environment cache request changed.")
     spec_root = target / "source"
+    if spec_root.is_symlink() or not spec_root.is_dir():
+        raise managed.ManagedEnvironmentError("Unsafe cached dependency recipe directory.")
     source_name = "uv.lock" if request["kind"] == "external_uv_lock" else "requirements.txt"
     if hashlib.sha256(_bytes(spec_root / source_name)).hexdigest() != request["specification_sha256"]:
         raise managed.ManagedEnvironmentError("Cached external dependency specification changed.")
@@ -204,8 +229,11 @@ def _verify(
         if _bytes(spec_root / "pyproject.toml") != _standalone_lock_project(lock):
             raise managed.ManagedEnvironmentError("Generated uv project metadata changed.")
     executable = managed._interpreter(target)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise managed.ManagedEnvironmentError("External interpreter is missing or not executable.")
     managed._run_command([uv, "pip", "check", "--python", str(executable)], timeout=120)
     observed = _probe(executable, request["python"])
+    _verify_recipe(spec_root, request, observed, uv=uv)
     if fingerprint_observation(observed) != marker["observed_fingerprint"]:
         raise managed.ManagedEnvironmentError("External environment installed inventory drifted.")
     return observed
@@ -219,7 +247,7 @@ def create_from_file(
     No TeAL version/source check, TeAL injection, or R1 import probe occurs.
     Installed distributions are registered as observed_unlocked, not locked.
     """
-    request, raw, metadata_bytes = _request(source, python=python)
+    request, raw, metadata_bytes, companion_bytes = _request(source, python=python)
     uv = managed._uv()
     root = managed._cache_root()
     key = managed._request_key(request)
@@ -236,7 +264,10 @@ def create_from_file(
                 shutil.rmtree(target)
             target.mkdir(parents=True)
             try:
+                stage = "Python provisioning"
                 python_request = request["python"] or request["requires_python"]
+                if request.get("python_implementation") == "pypy":
+                    python_request = "pypy@" + python_request
                 venv_args = [uv, "venv", str(target)]
                 if python_request is not None:
                     venv_args.extend(["--python", python_request])
@@ -248,6 +279,9 @@ def create_from_file(
                 (src_root / filename).write_bytes(raw)
                 if metadata_bytes is not None:
                     (src_root / "pyproject.toml").write_bytes(metadata_bytes)
+                if companion_bytes is not None:
+                    (src_root / "environment.json").write_bytes(companion_bytes)
+                stage = "dependency installation"
                 if request["kind"] == "external_uv_lock":
                     managed._run_command([
                         uv, "sync", "--frozen", "--no-dev", "--no-default-groups",
@@ -258,10 +292,12 @@ def create_from_file(
                         uv, "pip", "install", "--python", str(executable),
                         "-r", str(src_root / filename),
                     ], timeout=1800)
+                stage = "installed dependency verification"
                 managed._run_command(
                     [uv, "pip", "check", "--python", str(executable)], timeout=120,
                 )
                 observed = _probe(executable, request["python"])
+                _verify_recipe(src_root, request, observed, uv=uv)
                 marker = {
                     "request": request,
                     "observed_fingerprint": fingerprint_observation(observed),
@@ -269,10 +305,18 @@ def create_from_file(
                 pending = target / "external.json.pending"
                 pending.write_text(_canonical_json(marker), encoding="utf-8")
                 pending.replace(target / "external.json")
+            except managed.ManagedEnvironmentError as exc:
+                shutil.rmtree(target, ignore_errors=True)
+                raise managed.ManagedEnvironmentError(
+                    f"External environment {stage} failed. Check exact Python, "
+                    "package pins, index access and platform-compatible wheels/backend. "
+                    "No substitutions or relaxed retry were attempted. "
+                    f"Details: {exc}"
+                ) from exc
             except BaseException:
                 shutil.rmtree(target, ignore_errors=True)
                 raise
-        environment_id = register_observed(registry._catalog, observed)
+        environment_id = registry.register_observed(observed)
         registry._catalog.register_environment_source(
             environment_id, request["kind"], request["specification_sha256"],
             request["metadata_sha256"],
@@ -334,4 +378,176 @@ def find_cached_external_interpreter(environment_id: str) -> Path | None:
         raise managed.ManagedEnvironmentError(
             "External managed installation failed cache re-verification."
         ) from first_failure
+    return None
+
+
+def _verify_recipe(
+    source_root: Path, request: dict[str, Any], observed: dict[str, Any], *, uv: str,
+) -> None:
+    """Verify recipe-specific constraints before publishing or reusing a cache."""
+    is_lock = request["kind"] == "external_uv_lock"
+    raw = _bytes(source_root / ("uv.lock" if is_lock else "requirements.txt"))
+    expected = request.get("metadata_sha256")
+    if expected is not None:
+        companion_raw = _bytes(source_root / "environment.json")
+        if hashlib.sha256(companion_raw).hexdigest() != expected:
+            raise managed.ManagedEnvironmentError("Cached companion metadata changed.")
+        companion = interchange.parse_companion(companion_raw, raw, is_lock=is_lock)
+        interchange.verify_installed_companion(observed, companion)
+    elif not is_lock:
+        interchange.verify_requirements_pins(observed, raw)
+    if is_lock:
+        interchange.verify_lock_inventory(observed, raw)
+        # Export the frozen resolution (no re-resolution or installation) to
+        # check active lock dependencies, including packages missing entirely.
+        requirements = managed._run_command([
+            uv, "export", "--frozen", "--no-dev", "--no-default-groups",
+            "--no-emit-project", "--no-hashes", "--format", "requirements-txt",
+            "--directory", str(source_root),
+        ], timeout=120)
+        interchange.verify_requirements_pins(observed, requirements.encode("utf-8"), strict_lock=True)
+
+
+def export_cached_lock(
+    observed: dict[str, Any], destination: str | Path,
+) -> Path | None:
+    """Reuse a verified external lock, searching candidates deterministically.
+
+    Never install, rewrite, or substitute another inventory. Matching but
+    unverified locks are failures; continue searching exact-ID candidates
+    before surfacing a diagnostic. An absent lock permits generated export.
+    """
+    observed = normalize_observed(observed)
+    fingerprint = fingerprint_observation(observed)
+    root = managed._cache_root()
+    if not root.is_dir():
+        return None
+    first_failure: Exception | None = None
+    for target in sorted(root.iterdir()):
+        if target.is_symlink() or not target.is_dir() or not re.fullmatch(r"[a-f0-9]{64}", target.name):
+            continue
+        marker_path = target / "external.json"
+        if not marker_path.is_file() or marker_path.is_symlink():
+            continue
+        try:
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        if not isinstance(marker, dict) or marker.get("observed_fingerprint") != fingerprint:
+            continue
+        request = marker.get("request")
+        if not isinstance(request, dict) or request.get("kind") != "external_uv_lock":
+            continue
+        try:
+            if managed._request_key(request) != target.name:
+                raise managed.ManagedEnvironmentError("Retained lock cache request changed.")
+            with managed._request_lock(root / "locks" / (target.name + ".lock")):
+                actual = _verify(target, request, managed._uv())
+                if actual != observed:
+                    raise managed.ManagedEnvironmentError("Retained lock inventory differs from selected observation.")
+                raw = _bytes(target / "source" / "uv.lock")
+        except (OSError, ValueError, TypeError, KeyError, managed.ManagedEnvironmentError) as exc:
+            if first_failure is None:
+                first_failure = exc
+            continue
+        return interchange.export_retained_lock(actual, raw, destination)
+    if first_failure is not None:
+        raise managed.ManagedEnvironmentError(
+            "No retained external lock could be re-verified. Inspect the cache or export explicit requirements."
+        ) from first_failure
+    return None
+
+
+def export_recorded_lock(registry: Any, row: dict[str, Any], destination: str | Path) -> Path | None:
+    """Export retained recipe evidence for a historical observed inventory.
+
+    Source hashes recorded at successful installation identify the recipe,
+    not the interpreter. The original installation need not be available.
+    Legacy structured uv recipes can be reserialized losslessly, but must
+    not be described as the original lockfile bytes.
+    """
+    from text_analysis_lab.core import portable_locks
+    from text_analysis_lab.core.environments import EnvironmentRegistryError, normalize_environment
+
+    observed = normalize_observed(row["observation"])
+    sources = row["sources"]
+    external_hashes = {
+        source["specification_sha256"] for source in sources
+        if source["specification_kind"] == "external_uv_lock"
+    }
+    portable_hashes = {
+        source["specification_sha256"] for source in sources
+        if source["specification_kind"] == portable_locks.LOCK_KIND
+    }
+    root = managed._cache_root()
+    targets = sorted(root.iterdir()) if root.is_dir() else []
+    failures = []
+    for target in targets:
+        if target.is_symlink() or not target.is_dir() or not re.fullmatch(r"[a-f0-9]{64}", target.name):
+            continue
+        source_root = target / "source"
+        lock_path = source_root / "uv.lock"
+        if external_hashes and not source_root.is_symlink() and lock_path.is_file():
+            # Unrelated malformed caches are not evidence against this row.
+            claimed = False
+            try:
+                marker = json.loads((target / "external.json").read_text(encoding="utf-8"))
+                request = marker.get("request") if isinstance(marker, dict) else None
+                claimed = (isinstance(request, dict)
+                           and request.get("specification_sha256") in external_hashes
+                           and marker.get("observed_fingerprint") == row["fingerprint"])
+            except (OSError, ValueError, TypeError):
+                pass
+            try:
+                raw = _bytes(lock_path)
+            except (OSError, managed.ManagedEnvironmentError) as exc:
+                if claimed:
+                    failures.append(exc)
+                continue
+            if hashlib.sha256(raw).hexdigest() not in external_hashes:
+                if claimed:
+                    failures.append(managed.ManagedEnvironmentError("Retained lock source hash changed."))
+                continue
+            try:
+                lock = interchange.validate_lock_sources(raw)
+                _standalone_lock_project(lock)
+                if not SpecifierSet(lock["requires-python"]).contains(observed["python"]["version"]):
+                    raise managed.ManagedEnvironmentError("Retained lock Python conflicts with historical observation.")
+                interchange.verify_lock_inventory(observed, raw)
+            except (OSError, ValueError, KeyError, TypeError, managed.ManagedEnvironmentError) as exc:
+                failures.append(exc)
+                continue
+            return interchange.export_retained_lock(
+                observed, raw, destination, relationship="retained_historical_lock",
+            )
+    # The old portable cache keeps canonical structured data, not original bytes.
+    # Read only; never require D's parent/child compatibility changes or install.
+    for digest in sorted(portable_hashes):
+        try:
+            target = portable_locks._cache_target("env_" + digest)
+            recipe_path = target / "recipe.json"
+            if not target.is_symlink() and recipe_path.is_file():
+                spec = normalize_environment(json.loads(_bytes(recipe_path)))
+            else:
+                try:
+                    spec = registry.get("env_" + digest)["observation"]
+                except EnvironmentRegistryError:
+                    continue
+            if spec["kind"] != "portable_locked" or fingerprint_observation(spec) != digest:
+                raise managed.ManagedEnvironmentError("Retained structured lock digest differs.")
+            if spec["python"] != observed["python"]:
+                raise managed.ManagedEnvironmentError("Retained structured lock Python differs.")
+            raw = portable_locks._lock_toml(spec["lock"]["manifest"]["uv_lock"]).encode("utf-8")
+            interchange.verify_lock_inventory(observed, raw)
+            _standalone_lock_project(interchange.validate_lock_sources(raw))
+        except (OSError, ValueError, TypeError, KeyError, EnvironmentRegistryError, managed.ManagedEnvironmentError) as exc:
+            failures.append(exc)
+            continue
+        return interchange.export_retained_lock(
+            observed, raw, destination, relationship="retained_normalized_lock",
+        )
+    if failures:
+        raise managed.ManagedEnvironmentError(
+            "Retained historical recipe evidence could not be verified; inspect the source cache."
+        ) from failures[0]
     return None

@@ -1,0 +1,45 @@
+name: Cross-platform environment interchange
+
+on:
+  pull_request:
+    branches:
+      - main
+      - refactor/environment-manager-v2
+  workflow_dispatch:
+
+jobs:
+  origin:
+    name: Export retained conditional lock (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+      - run: uv python install 3.11
+      - run: uv sync --python 3.11 --no-default-groups
+      - run: uv run --no-default-groups --with pytest pytest --acceptance -q -rs tests/test_environment_interchange.py -k test_real_interchange_transfer
+        env:
+          TEAL_INTERCHANGE_TRANSFER_OUTPUT: ${{ github.workspace }}/interchange-transfer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interchange-transfer
+          path: interchange-transfer/
+          if-no-files-found: error
+
+  receiver:
+    name: Import identical conditional lock (Windows)
+    needs: origin
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+      - run: uv python install 3.11
+      - run: uv sync --python 3.11 --no-default-groups
+      - uses: actions/download-artifact@v4
+        with:
+          name: interchange-transfer
+          path: interchange-transfer
+      - run: uv run --no-default-groups --with pytest pytest --acceptance -q -rs tests/test_environment_interchange.py -k test_real_interchange_transfer
+        env:
+          TEAL_INTERCHANGE_TRANSFER_INPUT: ${{ github.workspace }}/interchange-transfer

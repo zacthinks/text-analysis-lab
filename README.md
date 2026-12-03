@@ -823,6 +823,46 @@ the user-level cache and their content hashes, plus the actual installed
 distribution identity, are recorded in the Project's SQLite catalog. No
 physical virtual environment or executable path is stored in the Project.
 
+Export current or historical installed software as a reconstruction recipe:
+
+```python
+lock = project.environments.export("current-recipe")
+pins = project.environments.export(
+    "historical-recipe", environment="Experiment", format="requirements",
+)
+restored = project.environments.create_from_file(lock, name="Reconstructed")
+```
+
+The export destination is a new directory; the returned path is the dependency
+file. Omit `environment` to observe the actual current interpreter, not the
+session's selected default; a name or immutable observed ID selects a historical
+inventory even without its interpreter. Formats are `uv.lock` (default),
+`requirements`, and `pip-freeze`. Keep the companion `environment.json`
+beside the dependency file: it binds the exact file bytes to the Python patch,
+implementation and, for generated recipes, package pins and immutable sources.
+Import checks it before installation and checks the installed packages before
+publishing readiness. A standalone dependency file without a companion is
+still supported. An explicit Python request conflicting with the companion fails.
+
+Retained locks are preferred when their source evidence is available: original
+bytes from a re-verified external installation, original bytes matching a
+historical source digest, or a losslessly reserialized older structured lock.
+The companion labels the relationship. If no retained recipe is available,
+uv resolves known pins into a new lock; a generated lock is not the original
+environment or a guarantee of universal portability. Local/editable installs,
+ambiguous duplicate inventories, unsafe URLs and missing immutable source
+references fail rather than silently substituting an index package. For an
+observed Git/archive install whose source URL was not retained, pass
+`sources={"package-name": "https://public.example/package"}` with an explicit
+trusted public URL; the retained commit or archive SHA256 constrains the recipe.
+No credentials, private/local origins, or host paths are copied from observed
+metadata. Ordinary index metadata does not prove the original index or wheel
+bytes; private sources must be supplied through appropriate installer access
+and unsupported lock URLs fail explicitly. Some exact installed inventories
+cannot be expressed as a portable lock, including incompatible platform wheels;
+there is no automatic relaxed re-resolution. Legacy specification APIs remain
+recipe-by-value interfaces, not executor registration.
+
 External dependency files are installation recipes, including `uv.lock`.
 Only the resulting verified installed inventory is registered. Cache reuse revalidates the source
 hashes, package inventory and `uv pip check`. Environment installation can

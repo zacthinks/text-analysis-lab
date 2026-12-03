@@ -384,7 +384,7 @@ def discovery_caches(tmp_path, monkeypatch):
         raw = ("# " + label + "\n").encode()
         source = tmp_path / (label + ".txt")
         source.write_bytes(raw)
-        request, _, _ = external._request(source, python="3.11.15")
+        request, _, _, _ = external._request(source, python="3.11.15")
         target = root / locks.managed._request_key(request)
         exe = executable(target)
         (target / "source").mkdir()
@@ -524,3 +524,86 @@ def test_explicit_binding_never_rediscovered_after_probe_failure(discovery_cache
         registry.bound_interpreter(env_id)
     assert seen == []
     assert registry._interpreter_bindings[env_id] == explicitly_bound
+
+
+def test_current_export_prefers_retained_normalized_lock_for_fresh_observation(tmp_path, monkeypatch):
+    import tomllib
+    from text_analysis_lab import Project
+    from text_analysis_lab.core import environments, environment_interchange, external_environments
+
+    spec = _spec()
+    digest = fingerprint_observation(spec)
+    root = tmp_path / "cache"
+    monkeypatch.setattr(locks.managed, "_cache_root", lambda: root)
+    actual = {
+        "schema_version": 2, "kind": "observed_unlocked",
+        "python": {"implementation": "cpython", "version": "3.11.15"},
+        "teal": {"version": "0.12.2"},
+        "distributions": [
+            {"name": "text-analysis-lab", "version": "0.12.2",
+             "vcs": "git", "vcs_commit": COMMIT},
+        ],
+    }
+    other = copy.deepcopy(actual)
+    other["distributions"].append({"name": "other", "version": "1"})
+    monkeypatch.setattr(environments, "observe_environment", lambda: other)
+    target = locks._cache_target("env_" + digest)
+    target.mkdir(parents=True)
+    (target / "recipe.json").write_text(json.dumps(spec), encoding="utf-8")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Recorded retained-lock export must not execute or resolve an interpreter")
+
+    with Project.create(tmp_path / "project", "retained-export") as project:
+        registry = project.environments
+        stale = registry.opening_id
+        current = registry.register_observed(actual)
+        assert current != stale
+        registry.set_default(stale)
+        project.catalog.register_environment_source(current, locks.LOCK_KIND, digest, None)
+        monkeypatch.setattr(environments, "observe_environment", lambda: actual)
+        monkeypatch.setattr(locks.managed, "_run_command", unexpected)
+        monkeypatch.setattr(external_environments, "_probe", unexpected)
+        monkeypatch.setattr(environment_interchange, "export_observation", unexpected)
+        before = registry.list()
+        implicit = registry.export(tmp_path / "current")
+        explicit = registry.export(tmp_path / "historical", environment=current)
+        for path in (implicit, explicit):
+            assert tomllib.loads(path.read_text(encoding="utf-8")) == spec["lock"]["manifest"]["uv_lock"]
+            metadata = environment_interchange.parse_companion(
+                (path.parent / "environment.json").read_bytes(), path.read_bytes(), is_lock=True,
+            )
+            assert metadata["relationship"] == "retained_normalized_lock"
+            assert metadata["python"] == actual["python"]
+        assert implicit.read_bytes() == explicit.read_bytes()
+        assert registry.list() == before
+        assert registry.opening_id == stale
+        assert registry.default["environment_id"] == stale
+
+
+def test_current_export_without_recorded_identity_uses_fresh_recipe(tmp_path, monkeypatch):
+    from text_analysis_lab import Project
+    from text_analysis_lab.core import environments, environment_interchange
+
+    original = {
+        "schema_version": 2, "kind": "observed_unlocked",
+        "python": {"implementation": "cpython", "version": "3.11.15"},
+        "teal": {"version": "0+unknown"},
+        "distributions": [{"name": "example", "version": "1"}],
+    }
+    fresh = copy.deepcopy(original)
+    fresh["distributions"][0]["version"] = "2"
+    monkeypatch.setattr(locks.managed, "_cache_root", lambda: tmp_path / "missing-cache")
+    monkeypatch.setattr(environments, "observe_environment", lambda: original)
+    with Project.create(tmp_path / "project", "fresh-export") as project:
+        registry = project.environments
+        before = registry.list()
+        monkeypatch.setattr(environments, "observe_environment", lambda: fresh)
+        sentinel = tmp_path / "fresh" / "uv.lock"
+        def generate(observed, destination, *, format, sources):
+            assert observed == environments.normalize_observed(fresh)
+            assert destination == sentinel.parent and format == "uv.lock" and sources is None
+            return sentinel
+        monkeypatch.setattr(environment_interchange, "export_observation", generate)
+        assert registry.export(sentinel.parent) == sentinel
+        assert registry.list() == before

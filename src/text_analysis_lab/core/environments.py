@@ -724,6 +724,51 @@ class EnvironmentRegistry:
         from text_analysis_lab.core.external_environments import plan_from_file
         return plan_from_file(source, python=python)
 
+    def export(
+        self, destination: str | Path, *, environment: str | None = None,
+        format: str = "uv.lock", sources: dict[str, str] | None = None,
+    ) -> Path:
+        """Export a reconstruction recipe, not a registered software identity.
+
+        Omit environment to observe the actual opening interpreter afresh,
+        independently of the selected execution default. An explicit name or
+        ID exports its historical installed observation without executing it.
+        Retained lock evidence is preferred to generated resolution. Historical
+        export uses recorded source digests, not a live interpreter.
+        Direct sources whose URLs were deliberately omitted from provenance
+        require explicit safe source references.
+        """
+        from text_analysis_lab.core import environment_interchange, external_environments
+
+        row = None
+        if environment is None:
+            observed = normalize_observed(observe_environment())
+        else:
+            row = self._select_observed(environment)
+            observed = normalize_observed(row["observation"])
+        if format == "uv.lock" and sources is None:
+            if row is None:
+                retained = external_environments.export_cached_lock(observed, destination)
+                if retained is not None:
+                    return retained
+                # Current software can have retained recipe evidence even
+                # when the live external cache has no applicable lock.
+                # Use the fresh observation, not the opening/default selector.
+                observed_id = "env_" + fingerprint_observation(observed)
+                try:
+                    row = self._select_observed(observed_id)
+                except EnvironmentNotFoundError:
+                    pass
+                else:
+                    self.verify_observed_executor(observed_id, observed, observed_id)
+            if row is not None:
+                retained = external_environments.export_recorded_lock(self, row, destination)
+                if retained is not None:
+                    return retained
+        return environment_interchange.export_observation(
+            observed, destination, format=format, sources=sources,
+        )
+
     def create_from_file(
         self, source: str | Path, *,
         name: str | None = None, python: str | None = None,
