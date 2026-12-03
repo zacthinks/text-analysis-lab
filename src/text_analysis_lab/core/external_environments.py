@@ -24,9 +24,9 @@ from text_analysis_lab.core import managed_environments as managed
 from text_analysis_lab.core import environment_interchange as interchange
 from text_analysis_lab.core.environments import (
     InvalidEnvironmentError,
+    normalize_observed,
     fingerprint_observation,
     _canonical_json,
-    normalize_observed,
 )
 
 _MAX_SPEC_BYTES = 8_000_000
@@ -204,7 +204,7 @@ def _verify(
     target: Path, request: dict[str, Any], uv: str,
 ) -> dict[str, Any]:
     marker_path = target / "external.json"
-    if target.is_symlink() or not target.is_dir() or not marker_path.is_file():
+    if target.is_symlink() or not target.is_dir() or marker_path.is_symlink() or not marker_path.is_file():
         raise managed.ManagedEnvironmentError("Unverified external environment cache.")
     try:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
@@ -216,6 +216,8 @@ def _verify(
             or not isinstance(marker["observed_fingerprint"], str)):
         raise managed.ManagedEnvironmentError("External environment cache request changed.")
     spec_root = target / "source"
+    if spec_root.is_symlink() or not spec_root.is_dir():
+        raise managed.ManagedEnvironmentError("Unsafe cached dependency recipe directory.")
     source_name = "uv.lock" if request["kind"] == "external_uv_lock" else "requirements.txt"
     if hashlib.sha256(_bytes(spec_root / source_name)).hexdigest() != request["specification_sha256"]:
         raise managed.ManagedEnvironmentError("Cached external dependency specification changed.")
@@ -227,9 +229,11 @@ def _verify(
         if _bytes(spec_root / "pyproject.toml") != _standalone_lock_project(lock):
             raise managed.ManagedEnvironmentError("Generated uv project metadata changed.")
     executable = managed._interpreter(target)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise managed.ManagedEnvironmentError("External interpreter is missing or not executable.")
     managed._run_command([uv, "pip", "check", "--python", str(executable)], timeout=120)
     observed = _probe(executable, request["python"])
-    _verify_recipe(spec_root, request, observed)
+    _verify_recipe(spec_root, request, observed, uv=uv)
     if fingerprint_observation(observed) != marker["observed_fingerprint"]:
         raise managed.ManagedEnvironmentError("External environment installed inventory drifted.")
     return observed
@@ -293,7 +297,7 @@ def create_from_file(
                     [uv, "pip", "check", "--python", str(executable)], timeout=120,
                 )
                 observed = _probe(executable, request["python"])
-                _verify_recipe(src_root, request, observed)
+                _verify_recipe(src_root, request, observed, uv=uv)
                 marker = {
                     "request": request,
                     "observed_fingerprint": fingerprint_observation(observed),
@@ -378,7 +382,7 @@ def find_cached_external_interpreter(environment_id: str) -> Path | None:
 
 
 def _verify_recipe(
-    source_root: Path, request: dict[str, Any], observed: dict[str, Any],
+    source_root: Path, request: dict[str, Any], observed: dict[str, Any], *, uv: str,
 ) -> None:
     """Verify recipe-specific constraints before publishing or reusing a cache."""
     is_lock = request["kind"] == "external_uv_lock"
@@ -394,26 +398,36 @@ def _verify_recipe(
         interchange.verify_requirements_pins(observed, raw)
     if is_lock:
         interchange.verify_lock_inventory(observed, raw)
+        # Export the frozen resolution (no re-resolution or installation) to
+        # check active lock dependencies, including packages missing entirely.
+        requirements = managed._run_command([
+            uv, "export", "--frozen", "--no-dev", "--no-default-groups",
+            "--no-emit-project", "--no-hashes", "--format", "requirements-txt",
+            "--directory", str(source_root),
+        ], timeout=120)
+        interchange.verify_requirements_pins(observed, requirements.encode("utf-8"))
 
 
 def export_cached_lock(
     observed: dict[str, Any], destination: str | Path,
 ) -> Path | None:
-    """Reuse an applicable retained external lock, if a verified cache exists.
+    """Reuse a verified external lock, searching candidates deterministically.
 
-    This does not consult a registry or install anything. A missing cache may
-    be handled by generated export; a matching but unverified cache fails
-    explicitly rather than silently replacing the original recipe.
+    Never install, rewrite, or substitute another inventory. Matching but
+    unverified locks are failures; continue searching exact-ID candidates
+    before surfacing a diagnostic. An absent lock permits generated export.
     """
+    observed = normalize_observed(observed)
     fingerprint = fingerprint_observation(observed)
     root = managed._cache_root()
     if not root.is_dir():
         return None
+    first_failure: Exception | None = None
     for target in sorted(root.iterdir()):
         if target.is_symlink() or not target.is_dir() or not re.fullmatch(r"[a-f0-9]{64}", target.name):
             continue
         marker_path = target / "external.json"
-        if not marker_path.is_file():
+        if not marker_path.is_file() or marker_path.is_symlink():
             continue
         try:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
@@ -424,11 +438,21 @@ def export_cached_lock(
         request = marker.get("request")
         if not isinstance(request, dict) or request.get("kind") != "external_uv_lock":
             continue
-        if managed._request_key(request) != target.name:
-            raise managed.ManagedEnvironmentError("Retained lock cache request changed.")
-        with managed._request_lock(root / "locks" / (target.name + ".lock")):
-            actual = _verify(target, request, managed._uv())
-            return interchange.export_retained_lock(
-                actual, _bytes(target / "source" / "uv.lock"), destination,
-            )
+        try:
+            if managed._request_key(request) != target.name:
+                raise managed.ManagedEnvironmentError("Retained lock cache request changed.")
+            with managed._request_lock(root / "locks" / (target.name + ".lock")):
+                actual = _verify(target, request, managed._uv())
+                if actual != observed:
+                    raise managed.ManagedEnvironmentError("Retained lock inventory differs from selected observation.")
+                raw = _bytes(target / "source" / "uv.lock")
+        except (OSError, ValueError, TypeError, KeyError, managed.ManagedEnvironmentError) as exc:
+            if first_failure is None:
+                first_failure = exc
+            continue
+        return interchange.export_retained_lock(actual, raw, destination)
+    if first_failure is not None:
+        raise managed.ManagedEnvironmentError(
+            "No retained external lock could be re-verified. Inspect the cache or export explicit requirements."
+        ) from first_failure
     return None
