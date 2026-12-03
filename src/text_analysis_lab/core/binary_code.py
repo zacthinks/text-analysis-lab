@@ -29,6 +29,7 @@ def binary_code(
     context_before: int = 2,
     context_after: int = 2,
     memo: str | None = None,
+    require_valid_environment: bool = True,
 ) -> BaseArtifact:
     """Interactively code every source observation as 0 or 1.
 
@@ -142,6 +143,7 @@ def binary_code(
         labels,
         data_fields=["label"],
         require_complete=True,
+        require_valid_environment=require_valid_environment,
         output_label=DEFAULT_OUTPUT_LABEL,
         memo=memo,
     )
