@@ -429,6 +429,7 @@ def translate(
     freeze_device: bool = False,
     coordinator_request_id: str | None = None,
     require_valid_environment: bool = True,
+    _selected_environment_id: str | None = None,
     **params: Any,
 ) -> Mapping[str, BaseArtifact]:
     """Run a new TeAL translation operation and return output artifacts by label."""
@@ -436,6 +437,10 @@ def translate(
     # For a strict degenerate session, inspect only the declared output
     # contract when alias reuse is possible. Never prepare/fit in that case.
     project.environments.refresh_local()
+    if _selected_environment_id is not None:
+        project.environments.require_local_execution(
+            _selected_environment_id, require_valid_environment=require_valid_environment,
+        )
     reuse_only = (
         require_valid_environment is True
         and project.environments.opening_id is None
